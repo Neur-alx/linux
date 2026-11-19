@@ -35,13 +35,20 @@
  *
  * This will cause the DRM device to be unplugged.
  */
+static void
+pvr_device_lost_work(struct work_struct *work)
+{
+	struct pvr_device *pvr_dev = container_of(work, struct pvr_device, lost_work);
+
+	if (!xchg(&pvr_dev->unplugged, true))
+		drm_dev_unplug(from_pvr_device(pvr_dev));
+}
+
 void
 pvr_device_lost(struct pvr_device *pvr_dev)
 {
-	if (!pvr_dev->lost) {
-		pvr_dev->lost = true;
-		drm_dev_unplug(from_pvr_device(pvr_dev));
-	}
+	if (!xchg(&pvr_dev->lost, true))
+		schedule_work(&pvr_dev->lost_work);
 }
 
 static int
@@ -293,6 +300,7 @@ int
 pvr_watchdog_init(struct pvr_device *pvr_dev)
 {
 	INIT_DELAYED_WORK(&pvr_dev->watchdog.work, pvr_watchdog_worker);
+	INIT_WORK(&pvr_dev->lost_work, pvr_device_lost_work);
 
 	return 0;
 }

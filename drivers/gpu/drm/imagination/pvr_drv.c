@@ -1487,8 +1487,9 @@ static void pvr_remove(struct platform_device *plat_dev)
 	 * drm_dev_enter(). pvr_device_lost() may already have done it, and
 	 * drm_dev_unplug() is not idempotent.
 	 */
-	if (!pvr_dev->lost)
+	if (!xchg(&pvr_dev->unplugged, true))
 		drm_dev_unplug(drm_dev);
+	cancel_work_sync(&pvr_dev->lost_work);
 
 	/* Let finished jobs be released. */
 	flush_workqueue(pvr_dev->sched_wq);
