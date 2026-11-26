@@ -351,6 +351,11 @@ static int mtk_gpt_init(struct platform_device *pdev)
 
 	/* Configure clock event */
 	mtk_gpt_setup(&to, TIMER_CLK_EVT, GPT_CTRL_OP_REPEAT);
+	/*
+	 * Keep the timer stopped until an event is programmed, so that
+	 * nothing is pending once the interrupt is enabled.
+	 */
+	mtk_gpt_clkevt_time_stop(&to, TIMER_CLK_EVT);
 	mtk_gpt_enable_irq(&to, TIMER_CLK_EVT);
 	clockevents_config_and_register(&to.clkevt, timer_of_rate(&to),
 					TIMER_SYNC_TICKS, 0xffffffff);
