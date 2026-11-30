@@ -399,14 +399,16 @@ fw_runtime_cfg_init(void *cpu_ptr, void *priv)
 	struct rogue_fwif_runtime_cfg *runtime_cfg = cpu_ptr;
 	struct pvr_device *pvr_dev = priv;
 	u32 clock_speed_hz = clk_get_rate(pvr_dev->core_clk);
+	u32 num_clusters = 0;
 
 	WARN_ON(!clock_speed_hz);
 
 	runtime_cfg->core_clock_speed = clock_speed_hz;
 	runtime_cfg->active_pm_latency_ms = 0;
 	runtime_cfg->active_pm_latency_persistant = true;
-	WARN_ON(PVR_FEATURE_VALUE(pvr_dev, num_clusters,
-				  &runtime_cfg->default_dusts_num_init) != 0);
+	/* A dust is a pair of clusters. */
+	WARN_ON(PVR_FEATURE_VALUE(pvr_dev, num_clusters, &num_clusters) != 0);
+	runtime_cfg->default_dusts_num_init = max(1U, num_clusters / 2);
 
 	/* Keep watchdog timer disabled. */
 	runtime_cfg->wdg_period_us = 0;
