@@ -165,6 +165,17 @@ config SND_SOC_MT8173_RT5650_RT5676
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT8173_RT5659
+	tristate "ASoC Audio driver for MT8173 with RT5659 and TFA9891"
+	depends on SND_SOC_MT8173 && I2C
+	select SND_SOC_RT5659
+	select SND_SOC_TFA989X
+	help
+	  This adds ASoC driver for MediaTek MT8173/MT8176 boards
+	  with the RT5659 codec and dual TFA9891 speaker amplifiers.
+	  Select Y if you have such device.
+	  If unsure select "N".
+
 config SND_SOC_MT8183
 	tristate "ASoC support for Mediatek MT8183 chip"
 	depends on ARCH_MEDIATEK
