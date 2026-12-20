@@ -1122,7 +1122,7 @@ static const struct reg_sequence s5k3l8_mode_4208x3120_regs[] = {
 	{0x316A, 0x00A0},
 };
 
-static const struct reg_sequence s5k3l8_mode_1280x720_regs[] = {
+static const struct reg_sequence s5k3l8_mode_1288x728_regs[] = {
 	{0x6028, 0x4000},
 	{0x0100, 0x0000},
 	{0x6028, 0x2000},
@@ -1130,12 +1130,12 @@ static const struct reg_sequence s5k3l8_mode_1280x720_regs[] = {
 	{0x6F12, 0x0040},
 	{0x6F12, 0x0040},
 	{0x6028, 0x4000},
-	{0x0344, 0x00C0},
-	{0x0346, 0x01E8},
-	{0x0348, 0x0FBF},
-	{0x034A, 0x0A57},
-	{0x034C, 0x0500},
-	{0x034E, 0x02D0},
+	{0x0344, 0x00B4},
+	{0x0346, 0x01DC},
+	{0x0348, 0x0FCB},
+	{0x034A, 0x0A63},
+	{0x034C, 0x0508},
+	{0x034E, 0x02D8},
 	{0x0900, 0x0113}, 
 	{0x0380, 0x0001}, 
 	{0x0382, 0x0001},
@@ -1228,15 +1228,15 @@ static const struct s5k2xx_mode s5k3l8_modes[] = {
 		.regs = s5k3l8_mode_2048x1536_regs,
 		.num_regs = ARRAY_SIZE(s5k3l8_mode_2048x1536_regs),
 	}, {
-		.width = 1280,
-		.height = 720,
+		.width = 1288,
+		.height = 728,
 		.fps = 30,
 		.fll_def = 2295,
-		.fll_min = 812,
+		.fll_min = 858,
 		.llp = 5808,
 		.link_freq_index = S5K2XX_LINK_FREQ_400MHZ_INDEX,
-		.regs = s5k3l8_mode_1280x720_regs,
-		.num_regs = ARRAY_SIZE(s5k3l8_mode_1280x720_regs),
+		.regs = s5k3l8_mode_1288x728_regs,
+		.num_regs = ARRAY_SIZE(s5k3l8_mode_1288x728_regs),
 	}
 };
 
