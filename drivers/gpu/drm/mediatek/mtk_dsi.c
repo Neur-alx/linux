@@ -756,6 +756,14 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		writel(FORCE_COMMIT | BYPASS_SHADOW,
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
+	/*
+	 * Start idle in command mode whatever was there before: the mode and start
+	 * bits survive the engine reset. (A stream that a bootloader left running
+	 * has been stopped properly at bind time, see
+	 * mtk_dsi_stop_inherited_stream().)
+	 */
+	writel(0, dsi->regs + DSI_START);
+	mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_phy_timconfig(dsi);
 
@@ -985,6 +993,41 @@ unsigned int mtk_dsi_encoder_index(struct device *dev)
 	return encoder_index;
 }
 
+/*
+ * A bootloader that shows a splash screen hands over with its video stream running.
+ * Stop it the way a stream is always stopped: command mode first, then wait for the
+ * engine to finish its frame. Clearing the start bit or resetting the engine under a
+ * running stream leaves the video state machine parked mid-frame, and neither the
+ * engine reset nor the block reset clears that: the next command then never starts
+ * (busy, command state idle).
+ */
+static void mtk_dsi_stop_inherited_stream(struct mtk_dsi *dsi)
+{
+	u32 val;
+
+	if (clk_prepare_enable(dsi->engine_clk))
+		return;
+	if (clk_prepare_enable(dsi->digital_clk))
+		goto out_engine;
+
+	if ((readl(dsi->regs + DSI_MODE_CTRL) & MODE) &&
+	    (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)) {
+		dev_info(dsi->host.dev, "stopping the video stream left running at handover\n");
+
+		mtk_dsi_set_cmd_mode(dsi);
+		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val, !(val & DSI_BUSY),
+				       100, 100000))
+			dev_warn(dsi->host.dev, "still busy (INTSTA %#x)\n", val);
+
+		writel(0, dsi->regs + DSI_START);
+		writel(0, dsi->regs + DSI_INTSTA);
+	}
+
+	clk_disable_unprepare(dsi->digital_clk);
+out_engine:
+	clk_disable_unprepare(dsi->engine_clk);
+}
+
 static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
 {
 	int ret;
@@ -994,6 +1037,8 @@ static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
 	ret = mtk_dsi_encoder_init(drm, dsi);
 	if (ret)
 		return ret;
+
+	mtk_dsi_stop_inherited_stream(dsi);
 
 	return device_reset_optional(dev);
 }
