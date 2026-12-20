@@ -77,6 +77,11 @@
 #define EDT_DEFAULT_NUM_X		1024
 #define EDT_DEFAULT_NUM_Y		1024
 
+#define EDT_MAX_VKEYS			8
+#define EDT_MAX_SLOTS			16
+#define EDT_VKEY_DEFAULT_TOL		40
+#define EDT_VKEY_GUARD			U32_MAX
+
 #define M06_REG_CMD(factory) ((factory) ? 0xf3 : 0xfc)
 #define M06_REG_ADDR(factory, addr) ((factory) ? (addr) & 0x7f : (addr) & 0x3f)
 
@@ -146,6 +151,13 @@ struct edt_ft5x06_ts_data {
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
+
+	unsigned int num_vkeys;
+	u32 vkey_y;
+	u32 vkey_tol;
+	u32 vkey_x[EDT_MAX_VKEYS];
+	u32 vkey_codes[EDT_MAX_VKEYS];
+	u32 slot_vkey[EDT_MAX_SLOTS];
 };
 
 struct edt_i2c_chip_data {
@@ -295,6 +307,98 @@ static const struct regmap_config edt_M06_i2c_regmap_config = {
 	.write = edt_M06_i2c_write,
 };
 
+static bool edt_ft5x06_handle_vkey(struct edt_ft5x06_ts_data *tsdata,
+				   int id, int type, int x, int y)
+{
+	u32 active;
+	unsigned int i;
+
+	if (id < 0 || id >= EDT_MAX_SLOTS)
+		return false;
+
+	active = tsdata->slot_vkey[id];
+	if (type == TOUCH_EVENT_UP) {
+		if (!active)
+			return false;
+		if (active != EDT_VKEY_GUARD)
+			input_report_key(tsdata->input, active, 0);
+		tsdata->slot_vkey[id] = 0;
+		return true;
+	}
+
+	if (active)
+		return true;
+
+	if (y != tsdata->vkey_y && y <= tsdata->prop.max_y)
+		return false;
+
+	for (i = 0; i < tsdata->num_vkeys; i++) {
+		if (abs(x - (int)tsdata->vkey_x[i]) <= (int)tsdata->vkey_tol) {
+			tsdata->slot_vkey[id] = tsdata->vkey_codes[i];
+			input_report_key(tsdata->input, tsdata->vkey_codes[i], 1);
+			return true;
+		}
+	}
+
+	dev_info_ratelimited(&tsdata->client->dev,
+			     "unmapped vkey touch x=%d y=%d id=%d\n",
+			     x, y, id);
+	tsdata->slot_vkey[id] = EDT_VKEY_GUARD;
+	return true;
+}
+
+static void edt_ft5x06_release_vkeys(struct edt_ft5x06_ts_data *tsdata)
+{
+	unsigned int i;
+
+	for (i = 0; i < EDT_MAX_SLOTS; i++) {
+		if (tsdata->slot_vkey[i] && tsdata->slot_vkey[i] != EDT_VKEY_GUARD)
+			input_report_key(tsdata->input, tsdata->slot_vkey[i], 0);
+		tsdata->slot_vkey[i] = 0;
+	}
+	input_sync(tsdata->input);
+}
+
+static int edt_ft5x06_parse_vkeys(struct device *dev,
+				  struct edt_ft5x06_ts_data *tsdata,
+				  struct input_dev *input)
+{
+	int n_keys, n_x, i, error;
+	u32 vkey_y;
+
+	if (device_property_read_u32(dev, "xiaomi,vkey-y", &vkey_y))
+		return 0;
+
+	n_keys = device_property_count_u32(dev, "linux,keycodes");
+	n_x = device_property_count_u32(dev, "xiaomi,vkey-x");
+	if (n_keys <= 0 || n_keys != n_x || n_keys > EDT_MAX_VKEYS) {
+		dev_err(dev, "Invalid vkey config: keys=%d x=%d\n", n_keys, n_x);
+		return -EINVAL;
+	}
+
+	error = device_property_read_u32_array(dev, "linux,keycodes",
+					       tsdata->vkey_codes, n_keys);
+	if (error)
+		return error;
+
+	error = device_property_read_u32_array(dev, "xiaomi,vkey-x",
+					       tsdata->vkey_x, n_keys);
+	if (error)
+		return error;
+
+	tsdata->vkey_y = vkey_y;
+	tsdata->vkey_tol = EDT_VKEY_DEFAULT_TOL;
+	device_property_read_u32(dev, "xiaomi,vkey-tolerance", &tsdata->vkey_tol);
+	tsdata->num_vkeys = n_keys;
+
+	for (i = 0; i < n_keys; i++)
+		input_set_capability(input, EV_KEY, tsdata->vkey_codes[i]);
+
+	dev_info(dev, "configured %u virtual keys at y=%u (tol=%u)\n",
+		 tsdata->num_vkeys, tsdata->vkey_y, tsdata->vkey_tol);
+	return 0;
+}
+
 static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 {
 	struct edt_ft5x06_ts_data *tsdata = dev_id;
@@ -332,6 +436,10 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 
 		id = (buf[2] >> 4) & 0x0f;
 		if (id >= tsdata->max_support_points)
+			continue;
+
+		if (tsdata->num_vkeys &&
+		    edt_ft5x06_handle_vkey(tsdata, id, type, x, y))
 			continue;
 
 		input_mt_slot(tsdata->input, id);
@@ -1300,6 +1408,10 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 
 	touchscreen_parse_properties(input, true, &tsdata->prop);
 
+	error = edt_ft5x06_parse_vkeys(&client->dev, tsdata, input);
+	if (error)
+		return error;
+
 	error = input_mt_init_slots(input, tsdata->max_support_points,
 				    INPUT_MT_DIRECT);
 	if (error) {
@@ -1354,6 +1466,9 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
+
+	if (tsdata->num_vkeys)
+		edt_ft5x06_release_vkeys(tsdata);
 
 	/* Enter hibernate mode. */
 	ret = regmap_write(tsdata->regmap, PMOD_REGISTER_OPMODE,
