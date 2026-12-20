@@ -64,6 +64,8 @@
 
 struct scpsys_domain {
 	struct generic_pm_domain genpd;
+	/* found on at registration and left as the bootloader set it up */
+	bool taken_over;
 	const struct scpsys_domain_data *data;
 	const struct scpsys_hwv_domain_data *hwv_data;
 	struct scpsys *scpsys;
@@ -995,6 +997,29 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		if (domain_is_on)
 			dev_warn(scpsys->dev,
 				 "%pOF: A default off power domain has been ON\n", node);
+	} else if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL &&
+		   scpsys_domain_is_on(pd)) {
+		/*
+		 * The bootloader left this domain on, possibly with hardware running
+		 * in it (its display pipeline, in MM). Re-running the power sequence
+		 * resets that hardware, so only take the references the power-off
+		 * path expects: regulator and clocks.
+		 */
+		dev_info(scpsys->dev, "%pOF: already on, not re-running its power sequence\n",
+			 node);
+		ret = scpsys_regulator_enable(pd->supply);
+		if (!ret)
+			ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+		if (!ret)
+			ret = clk_bulk_prepare_enable(pd->num_subsys_clks, pd->subsys_clks);
+		if (ret < 0) {
+			dev_err(scpsys->dev, "%pOF: failed to take over domain: %d\n", node, ret);
+			goto err_put_subsys_clocks;
+		}
+
+		pd->taken_over = true;
+		if (MTK_SCPD_CAPS(pd, MTK_SCPD_ALWAYS_ON))
+			pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_ALWAYS_ON)) {
 		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 	}
@@ -1088,6 +1113,18 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd, bool powered_on)
 		dev_err(pd->scpsys->dev,
 			"failed to remove domain '%s' : %d - state may be inconsistent\n",
 			pd->genpd.name, ret);
+
+	if (pd->taken_over) {
+		/*
+		 * A probe deferral lands here. Leave a domain the bootloader left on
+		 * exactly as it is, references included: powering it off, or dropping
+		 * its clocks to zero, stops whatever runs in it. The next probe finds
+		 * it on and takes it over again.
+		 */
+		dev_info(scpsys->dev, "keeping '%s' on through the probe cleanup\n",
+			 pd->genpd.name);
+		return;
+	}
 
 	/*
 	 * Domains with MTK_SCPD_KEEP_DEFAULT_OFF are registered as off and were
@@ -1451,7 +1488,7 @@ static int scpsys_probe(struct platform_device *pdev)
 		struct scpsys_domain *pd;
 
 		pd = to_scpsys_domain(scpsys->domains[added_pds_idx[num_powered_pds]]);
-		if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
+		if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF) || pd->taken_over)
 			continue;
 
 		ret = pd->genpd.power_on(&pd->genpd);
