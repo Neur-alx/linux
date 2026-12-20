@@ -376,19 +376,14 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base;
+	void __iomem *wdt_base = mtk_wdt->wdt_base;
+	u32 mode = readl(wdt_base + WDT_MODE);
+	u32 len = readl(wdt_base + WDT_LENGTH);
 
-	wdt_base = mtk_wdt->wdt_base;
-
-	/*
-	 * The bootloader may have left it in dual mode, where a timeout only
-	 * raises the bark IRQ and the reset comes one timeout later. Apply
-	 * this driver's mode instead, as mtk_wdt_start() does.
-	 */
-	if (readl(wdt_base + WDT_MODE) & WDT_MODE_EN) {
-		set_bit(WDOG_HW_RUNNING, &wdt_dev->status);
-		mtk_wdt_start(wdt_dev);
-	}
+	pr_info("mtk_wdt_init: WDT_MODE=0x%08x WDT_LENGTH=0x%08x -> stopping\n",
+		mode, len);
+	mtk_wdt_ping(wdt_dev);
+	mtk_wdt_stop(wdt_dev);
 }
 
 static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
