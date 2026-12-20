@@ -6,6 +6,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -1278,6 +1279,10 @@ struct s5k2xx {
 
 	/* Streaming on/off */
 	bool streaming;
+
+	/* Optional VCM lens phandle (lens-focus) powered while streaming */
+	struct i2c_client *lens_client;
+	bool lens_active;
 };
 
 static int s5k2xx_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -1476,6 +1481,54 @@ static void s5k2xx_assign_pad_format(const struct s5k2xx_mode *mode,
 	fmt->field = V4L2_FIELD_NONE;
 }
 
+static void s5k2xx_lens_get(struct s5k2xx *s5k2xx)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&s5k2xx->sd);
+	struct device_node *lens_np;
+	struct v4l2_subdev *lens_sd;
+	int ret;
+
+	if (s5k2xx->lens_active)
+		return;
+
+	if (!s5k2xx->lens_client && client->dev.of_node) {
+		lens_np = of_parse_phandle(client->dev.of_node, "lens-focus", 0);
+		if (lens_np) {
+			s5k2xx->lens_client = of_find_i2c_device_by_node(lens_np);
+			of_node_put(lens_np);
+		}
+	}
+
+	if (!s5k2xx->lens_client || !pm_runtime_enabled(&s5k2xx->lens_client->dev))
+		return;
+
+	ret = pm_runtime_resume_and_get(&s5k2xx->lens_client->dev);
+	if (ret < 0) {
+		dev_warn(&client->dev, "failed to resume lens: %d\n", ret);
+		return;
+	}
+	s5k2xx->lens_active = true;
+
+	/*
+	 * Userspace (e.g. pipewire/libcamera) may keep the lens subdev open
+	 * across sensor stream off/on, preventing pm_runtime_resume from
+	 * re-running. Re-apply the current focus control now that sensor
+	 * I/O power (vgp2) is guaranteed active.
+	 */
+	lens_sd = i2c_get_clientdata(s5k2xx->lens_client);
+	if (lens_sd && lens_sd->ctrl_handler)
+		v4l2_ctrl_handler_setup(lens_sd->ctrl_handler);
+}
+
+static void s5k2xx_lens_put(struct s5k2xx *s5k2xx)
+{
+	if (!s5k2xx->lens_active || !s5k2xx->lens_client)
+		return;
+
+	pm_runtime_put_sync(&s5k2xx->lens_client->dev);
+	s5k2xx->lens_active = false;
+}
+
 static int s5k2xx_start_streaming(struct s5k2xx *s5k2xx)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&s5k2xx->sd);
@@ -1507,12 +1560,16 @@ static int s5k2xx_start_streaming(struct s5k2xx *s5k2xx)
 		return ret;
 	}
 
+	s5k2xx_lens_get(s5k2xx);
+
 	return 0;
 }
 
 static void s5k2xx_stop_streaming(struct s5k2xx *s5k2xx)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&s5k2xx->sd);
+
+	s5k2xx_lens_put(s5k2xx);
 
 	if (regmap_write(s5k2xx->rmap, S5K2XX_REG_MODE_SELECT,
 			    S5K2XX_MODE_STANDBY))
@@ -1876,6 +1933,9 @@ static void s5k2xx_remove(struct i2c_client *client)
 	v4l2_async_unregister_subdev(sd);
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(sd->ctrl_handler);
+	s5k2xx_lens_put(s5k2xx);
+	if (s5k2xx->lens_client)
+		put_device(&s5k2xx->lens_client->dev);
 	pm_runtime_disable(&client->dev);
 	mutex_destroy(&s5k2xx->lock);
 }
