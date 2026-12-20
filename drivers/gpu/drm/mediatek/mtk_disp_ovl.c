@@ -9,8 +9,10 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -20,6 +22,7 @@
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 
+#define DISP_REG_OVL_STA			0x0000
 #define DISP_REG_OVL_INTEN			0x0004
 #define OVL_FME_CPL_INT					BIT(1)
 #define DISP_REG_OVL_INTSTA			0x0008
@@ -604,6 +607,42 @@ static const struct component_ops mtk_disp_ovl_component_ops = {
 	.unbind = mtk_disp_ovl_unbind,
 };
 
+static bool mtk_disp_ovl_stop_bootloader(void __iomem *regs, unsigned int addr,
+					 unsigned int layer_nr, u32 *en_out,
+					 u32 *sta_before_out, u32 *sta_after_out,
+					 int *poll_out)
+{
+	u32 ovl_en = readl(regs + DISP_REG_OVL_EN);
+	u32 ovl_sta, sta_after;
+	unsigned int i;
+	int poll_ret;
+
+	writel(0x0, regs + DISP_REG_OVL_INTEN);
+	if (!(ovl_en & BIT(0))) {
+		writel(0x0, regs + DISP_REG_OVL_INTSTA);
+		return false;
+	}
+
+	ovl_sta = readl(regs + DISP_REG_OVL_STA);
+	writel(0x0, regs + DISP_REG_OVL_EN);
+	poll_ret = readl_poll_timeout_atomic(regs + DISP_REG_OVL_STA, sta_after,
+					     !(sta_after & BIT(0)), 100, 50000);
+	writel(0x0, regs + DISP_REG_OVL_SRC_CON);
+	for (i = 0; i < layer_nr; i++) {
+		writel(0x0, regs + DISP_REG_OVL_CON(i));
+		writel(0x0, regs + addr + 0x20 * i);
+	}
+	writel(0x1, regs + DISP_REG_OVL_RST);
+	writel(0x0, regs + DISP_REG_OVL_RST);
+	writel(0x0, regs + DISP_REG_OVL_INTSTA);
+
+	*en_out = ovl_en;
+	*sta_before_out = ovl_sta;
+	*sta_after_out = readl(regs + DISP_REG_OVL_STA);
+	*poll_out = poll_ret;
+	return true;
+}
+
 static int mtk_disp_ovl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -638,12 +677,21 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, priv);
 
 	/*
-	 * A bootloader that leaves the overlay running may leave its interrupts
-	 * enabled too. One arriving between the vblank callback registration and the
-	 * first CRTC state is a NULL dereference in mtk_crtc_ddp_config().
+	 * Ensure any bootloader overlay interrupts and active scanout are
+	 * cleared before IRQ registration and before SMI/IOMMU enables MMU_EN.
 	 */
-	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
-	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+	{
+		u32 ovl_en, ovl_sta, sta_after;
+		int poll_ret;
+
+		if (mtk_disp_ovl_stop_bootloader(priv->regs, priv->data->addr,
+						 priv->data->layer_nr,
+						 &ovl_en, &ovl_sta,
+						 &sta_after, &poll_ret))
+			dev_info(dev,
+				 "stopped bootloader ovl in probe (en=0x%x sta=0x%x->0x%x poll=%d)\n",
+				 ovl_en, ovl_sta, sta_after, poll_ret);
+	}
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
@@ -788,3 +836,37 @@ struct platform_driver mtk_disp_ovl_driver = {
 		.of_match_table = mtk_disp_ovl_driver_dt_match,
 	},
 };
+
+#ifdef CONFIG_DRM_MEDIATEK
+static int __init mtk_disp_ovl_stop_bootloader_init(void)
+{
+	struct device_node *np;
+
+	for_each_matching_node(np, mtk_disp_ovl_driver_dt_match) {
+		const struct of_device_id *id;
+		const struct mtk_disp_ovl_data *data;
+		void __iomem *regs;
+		u32 ovl_en, ovl_sta, sta_after;
+		int poll_ret;
+
+		if (!of_device_is_available(np))
+			continue;
+		id = of_match_node(mtk_disp_ovl_driver_dt_match, np);
+		if (!id || !id->data)
+			continue;
+		data = id->data;
+		regs = of_iomap(np, 0);
+		if (!regs)
+			continue;
+		if (mtk_disp_ovl_stop_bootloader(regs, data->addr,
+						 data->layer_nr,
+						 &ovl_en, &ovl_sta,
+						 &sta_after, &poll_ret))
+			pr_info("mediatek-disp-ovl: early stopped bootloader %pOFn (en=0x%x sta=0x%x->0x%x poll=%d)\n",
+				np, ovl_en, ovl_sta, sta_after, poll_ret);
+		iounmap(regs);
+	}
+	return 0;
+}
+subsys_initcall(mtk_disp_ovl_stop_bootloader_init);
+#endif

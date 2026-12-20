@@ -10,6 +10,7 @@
 #include <linux/component.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/gfp.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -518,6 +519,12 @@ static irqreturn_t mtk_iommu_isr(int irq, void *dev_id)
 		}
 		fault_larb = data->plat_data->larbid_remap[fault_larb][sub_comm];
 	}
+
+	dev_info_ratelimited(
+		bank->parent_dev,
+		"m4u fault irq: st1=0x%x iova=0x%llx pa=0x%llx master=0x%x(larb=%d port=%d) layer=%d %s\n",
+		int_state, fault_iova, fault_pa, regval, fault_larb, fault_port,
+		layer, str_write_read(write));
 
 	if (!dom || report_iommu_fault(&dom->domain, bank->parent_dev, fault_iova,
 			       write ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ)) {
@@ -1152,6 +1159,12 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
 			 upper_32_bits(data->protect_base);
 	writel_relaxed(regval, bankx->base + REG_MMU_IVRP_PADDR);
 
+	dev_info(bankx->parent_dev,
+		 "m4u hw_init bank%u: irq=%d ctrl=0x%x ivrp=0x%x enable_4GB=%d\n",
+		 bankid, bankx->irq,
+		 readl_relaxed(bank0->base + REG_MMU_CTRL_REG),
+		 regval, data->enable_4GB);
+
 	if (devm_request_irq(bankx->parent_dev, bankx->irq, mtk_iommu_isr, 0,
 			     dev_name(bankx->parent_dev), (void *)bankx)) {
 		writel_relaxed(0, bankx->base + REG_MMU_PT_BASE_ADDR);
@@ -1289,6 +1302,11 @@ err_larbdev_put:
 	return ret;
 }
 
+static void mtk_iommu_free_protect(void *addr)
+{
+	free_pages((unsigned long)addr, 0);
+}
+
 static int mtk_iommu_probe(struct platform_device *pdev)
 {
 	struct mtk_iommu_data   *data;
@@ -1299,7 +1317,7 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 	struct regmap		*infracfg;
 	void                    *protect;
 	int                     ret, banks_num, i = 0;
-	u32			val;
+	u32			val = 0;
 	char                    *p;
 	struct mtk_iommu_bank_data *bank;
 	void __iomem		*base;
@@ -1311,9 +1329,12 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 	data->plat_data = of_device_get_match_data(dev);
 
 	/* Protect memory. HW will access here while translation fault.*/
-	protect = devm_kcalloc(dev, 2, MTK_PROTECT_PA_ALIGN, GFP_KERNEL);
+	protect = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO | GFP_DMA32, 0);
 	if (!protect)
 		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, mtk_iommu_free_protect, protect);
+	if (ret)
+		return ret;
 	data->protect_base = ALIGN(virt_to_phys(protect), MTK_PROTECT_PA_ALIGN);
 
 	if (MTK_IOMMU_HAS_FLAG(data->plat_data, HAS_4GB_MODE)) {
@@ -1348,6 +1369,9 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 			return ret;
 		data->enable_4GB = !!(val & F_DDR_4GB_SUPPORT_EN);
 	}
+
+	dev_info(dev, "m4u probe: infra_misc=0x%x enable_4GB=%d protect_pa=%pa\n",
+		 val, data->enable_4GB, &data->protect_base);
 
 	banks_num = data->plat_data->banks_num;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);

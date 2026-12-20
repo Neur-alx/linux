@@ -737,6 +737,9 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 		mtk_smi_larb_sleep_ctrl_disable(larb);
 
 	/* Configure the basic setting for this larb */
+	if (larb->larbid == 0)
+		dev_info(dev, "smi larb%d resume: mmu_en=0x%x\n",
+			 larb->larbid, larb->mmu ? *larb->mmu : 0);
 	return larb_gen->config_port(dev);
 }
 
