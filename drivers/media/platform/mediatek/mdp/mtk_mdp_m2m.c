@@ -38,9 +38,10 @@ struct mtk_mdp_pix_limit {
 	u16 target_rot_en_h;
 };
 
+/* MT21C is laid out in tiles of 16x32 pixels */
 static struct mtk_mdp_pix_align mtk_mdp_size_align = {
 	.org_w			= 16,
-	.org_h			= 16,
+	.org_h			= 32,
 	.target_w		= 2,
 	.target_h		= 2,
 };
@@ -229,6 +230,15 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 	 */
 	org_w = pix_mp->width;
 	org_h = pix_mp->height;
+
+	/*
+	 * A tiled source covers whole tiles: round up, so that the picture
+	 * is not cut, and leave the visible part to the crop rectangle.
+	 */
+	if (fmt->align && V4L2_TYPE_IS_OUTPUT(f->type)) {
+		pix_mp->width = ALIGN(pix_mp->width, align_w);
+		pix_mp->height = ALIGN(pix_mp->height, align_h);
+	}
 
 	mtk_mdp_bound_align_image(&pix_mp->width, min_w, max_w, align_w,
 				  &pix_mp->height, min_h, max_h, align_h);
@@ -838,7 +848,6 @@ static int mtk_mdp_m2m_s_selection(struct file *file, void *fh,
 	struct mtk_mdp_ctx *ctx = file_to_ctx(file);
 	struct mtk_mdp_frame *frame;
 	struct v4l2_rect new_r;
-	struct mtk_mdp_variant *variant = ctx->mdp_dev->variant;
 	int ret;
 	bool valid = false;
 
@@ -865,24 +874,12 @@ static int mtk_mdp_m2m_s_selection(struct file *file, void *fh,
 	else
 		frame = &ctx->d_frame;
 
-	/* Check to see if scaling ratio is within supported range */
-	if (V4L2_TYPE_IS_OUTPUT(s->type))
-		ret = mtk_mdp_check_scaler_ratio(variant, new_r.width,
-			new_r.height, ctx->d_frame.crop.width,
-			ctx->d_frame.crop.height,
-			ctx->ctrls.rotate->val);
-	else
-		ret = mtk_mdp_check_scaler_ratio(variant,
-			ctx->s_frame.crop.width,
-			ctx->s_frame.crop.height, new_r.width,
-			new_r.height, ctx->ctrls.rotate->val);
-
-	if (ret) {
-		dev_info(&ctx->mdp_dev->pdev->dev,
-			"Out of scaler range");
-		return -EINVAL;
-	}
-
+	/*
+	 * The scaling ratio is not checked here: the other side's size may
+	 * still change, and a client that sets the source crop before the
+	 * destination format would be refused. The firmware refuses an
+	 * unsupported ratio when processing.
+	 */
 	s->r = new_r;
 	frame->crop = new_r;
 

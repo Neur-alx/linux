@@ -5,6 +5,7 @@
  *         Tiffany Lin <tiffany.lin@mediatek.com>
  */
 
+#include <linux/sizes.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
@@ -382,10 +383,11 @@ static int vidioc_try_fmt_vid_out_mplane(struct file *file, void *priv,
 		fmt = mtk_vdec_find_format(f, dec_pdata);
 	}
 
-	if (pix_fmt_mp->plane_fmt[0].sizeimage == 0) {
-		mtk_v4l2_vdec_err(ctx, "sizeimage of output format must be given");
-		return -EINVAL;
-	}
+	/* The client may leave the size of the bitstream buffers to us */
+	if (pix_fmt_mp->plane_fmt[0].sizeimage == 0)
+		pix_fmt_mp->plane_fmt[0].sizeimage =
+			max_t(u32, SZ_1M,
+			      pix_fmt_mp->width * pix_fmt_mp->height * 3 / 4);
 
 	return vidioc_try_fmt(ctx, f, fmt);
 }
@@ -403,6 +405,13 @@ static int vidioc_vdec_g_selection(struct file *file, void *priv,
 
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+		/*
+		 * The visible rectangle (dev-decoder.rst), which for H.264 is
+		 * the stream's cropping rectangle and not the picture size the
+		 * firmware reports, which is a whole number of macroblocks.
+		 */
+		if (!vdec_if_get_param(ctx, GET_PARAM_CROP_INFO, &s->r))
+			break;
 		s->r.left = 0;
 		s->r.top = 0;
 		s->r.width = ctx->picinfo.pic_w;
@@ -890,6 +899,8 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 		}
 		return;
 	}
+
+	ctx->last_buf_pending = false;
 
 	if (ctx->state >= MTK_STATE_HEADER) {
 
