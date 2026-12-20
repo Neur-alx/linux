@@ -633,6 +633,16 @@ config DRM_PANEL_NOVATEK_NT35510
 	  around the Novatek NT35510 display controller, such as some
 	  Hydis panels.
 
+config DRM_PANEL_NOVATEK_NT35523
+	tristate "Novatek NT35523 based Sharp 1536x2048 dual-DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the Sharp 7.9" 1536x2048
+	  panel with a Novatek NT35523 driver IC, as found in the Xiaomi Mi Pad 3.
+	  The panel is driven over two DSI links by a host that splits the image.
+
 config DRM_PANEL_NOVATEK_NT35532
 	tristate "Novatek NT35532-based DSI video mode panel"
 	depends on OF
