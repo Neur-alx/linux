@@ -49,6 +49,7 @@
 #define DSI_RESET			BIT(0)
 #define DSI_EN				BIT(1)
 #define DPHY_RESET			BIT(2)
+#define DSI_DUAL_EN			BIT(4)
 
 #define DSI_MODE_CTRL		0x14
 #define MODE				(3)
@@ -229,6 +230,14 @@ struct mtk_dsi {
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
 	const struct mtk_dsi_driver_data *driver_data;
+
+	/*
+	 * Dual link: a second DSI controller that carries the other half of every
+	 * line. It has no device of its own here; this controller owns it and runs
+	 * it as a copy of itself (same timings, same commands, paired start).
+	 */
+	struct mtk_dsi *slave;
+	bool is_slave;
 };
 
 static inline struct mtk_dsi *bridge_to_dsi(struct drm_bridge *b)
@@ -709,16 +718,16 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
 		usleep_range(1000, 3000);
 		/* The reaction time after pulling up the mipi signal for dsi_rx */
 	}
+
+	if (dsi->slave)
+		mtk_dsi_lane_ready(dsi->slave);
 }
 
-static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+static int mtk_dsi_link_poweron(struct mtk_dsi *dsi)
 {
 	struct device *dev = dsi->host.dev;
 	int ret;
 	u32 bit_per_pixel;
-
-	if (++dsi->refcount != 1)
-		return 0;
 
 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (ret < 0) {
@@ -733,7 +742,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
 		dev_err(dev, "Failed to set data rate: %d\n", ret);
-		goto err_refcount;
+		return ret;
 	}
 
 	phy_power_on(dsi->phy);
@@ -757,12 +766,13 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
 	/*
-	 * Start idle in command mode whatever was there before: the mode and start
-	 * bits survive the engine reset. (A stream that a bootloader left running
-	 * has been stopped properly at bind time, see
+	 * Start idle in command mode whatever was there before: the mode, start and
+	 * dual-link bits survive the engine reset. (A stream that a bootloader left
+	 * running has been stopped properly at bind time, see
 	 * mtk_dsi_stop_inherited_stream().)
 	 */
 	writel(0, dsi->regs + DSI_START);
+	mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_DUAL_EN, 0);
 	mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_phy_timconfig(dsi);
@@ -770,16 +780,113 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_ps_control(dsi, true);
 	mtk_dsi_set_vm_cmd(dsi);
 	mtk_dsi_config_vdo_timing(dsi);
-	mtk_dsi_set_interrupt_enable(dsi);
+	/* the second link of a pair has no interrupt handler: it is polled */
+	if (dsi->is_slave)
+		writel(0, dsi->regs + DSI_INTEN);
+	else
+		mtk_dsi_set_interrupt_enable(dsi);
 
 	return 0;
 err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
 err_phy_power_off:
 	phy_power_off(dsi->phy);
+	return ret;
+}
+
+static void mtk_dsi_link_poweroff(struct mtk_dsi *dsi)
+{
+	mtk_dsi_reset_engine(dsi);
+	mtk_dsi_lane0_ulp_mode_enter(dsi);
+	mtk_dsi_clk_ulp_mode_enter(dsi);
+	/* set the lane number as 0 to pull down mipi */
+	writel(0, dsi->regs + DSI_TXRX_CTRL);
+
+	mtk_dsi_disable(dsi);
+
+	clk_disable_unprepare(dsi->engine_clk);
+	clk_disable_unprepare(dsi->digital_clk);
+
+	phy_power_off(dsi->phy);
+
+	dsi->lanes_ready = false;
+}
+
+static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+{
+	int ret;
+
+	if (++dsi->refcount != 1)
+		return 0;
+
+	ret = mtk_dsi_link_poweron(dsi);
+	if (ret)
+		goto err_refcount;
+
+	if (dsi->slave) {
+		ret = mtk_dsi_link_poweron(dsi->slave);
+		if (ret) {
+			mtk_dsi_link_poweroff(dsi);
+			goto err_refcount;
+		}
+	}
+
+	return 0;
 err_refcount:
 	dsi->refcount--;
 	return ret;
+}
+
+static void mtk_dsi_wait_for_idle(struct mtk_dsi *dsi);
+
+/*
+ * Stop video mode and leave the engine idle in command mode. On a dual link this
+ * is the vendor sequence: both controllers to command mode, wait until both are
+ * idle, and only then drop the pairing and the start bits.
+ */
+static int mtk_dsi_video_stop(struct mtk_dsi *dsi)
+{
+	struct mtk_dsi *slave = dsi->slave;
+	int ret;
+
+	if (!slave) {
+		mtk_dsi_stop(dsi);
+		return mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+	}
+
+	mtk_dsi_irq_data_clear(dsi, VM_DONE_INT_FLAG);
+	mtk_dsi_set_cmd_mode(dsi);
+	mtk_dsi_set_cmd_mode(slave);
+	ret = mtk_dsi_wait_for_irq_done(dsi, VM_DONE_INT_FLAG, 500) ? 0 : -ETIME;
+	if (ret)
+		dev_err(dsi->host.dev, "dual link: failed to switch to command mode\n");
+	mtk_dsi_wait_for_idle(slave);
+
+	mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_DUAL_EN, 0);
+	mtk_dsi_mask(slave, DSI_CON_CTRL, DSI_DUAL_EN, 0);
+	mtk_dsi_stop(dsi);
+	mtk_dsi_stop(slave);
+
+	return ret;
+}
+
+/* Enter video mode (or whatever mode the panel asked for) and start the engine. */
+static void mtk_dsi_video_start(struct mtk_dsi *dsi)
+{
+	struct mtk_dsi *slave = dsi->slave;
+
+	if (slave) {
+		/* the start bits must be clear before the two links are paired */
+		mtk_dsi_stop(dsi);
+		mtk_dsi_stop(slave);
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_DUAL_EN, DSI_DUAL_EN);
+		mtk_dsi_mask(slave, DSI_CON_CTRL, DSI_DUAL_EN, DSI_DUAL_EN);
+		mtk_dsi_set_mode(slave);
+	}
+
+	mtk_dsi_set_mode(dsi);
+	/* paired links start together from the first controller's start bit */
+	mtk_dsi_start(dsi);
 }
 
 static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
@@ -797,23 +904,11 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	 * mtk_dsi_start() needs to be called in mtk_output_dsi_enable(),
 	 * after dsi is fully set.
 	 */
-	mtk_dsi_stop(dsi);
+	mtk_dsi_video_stop(dsi);
 
-	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
-	mtk_dsi_reset_engine(dsi);
-	mtk_dsi_lane0_ulp_mode_enter(dsi);
-	mtk_dsi_clk_ulp_mode_enter(dsi);
-	/* set the lane number as 0 to pull down mipi */
-	writel(0, dsi->regs + DSI_TXRX_CTRL);
-
-	mtk_dsi_disable(dsi);
-
-	clk_disable_unprepare(dsi->engine_clk);
-	clk_disable_unprepare(dsi->digital_clk);
-
-	phy_power_off(dsi->phy);
-
-	dsi->lanes_ready = false;
+	if (dsi->slave)
+		mtk_dsi_link_poweroff(dsi->slave);
+	mtk_dsi_link_poweroff(dsi);
 }
 
 static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
@@ -821,10 +916,12 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 	if (dsi->enabled)
 		return;
 
-	mtk_dsi_set_mode(dsi);
-	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+	if (dsi->mode_flags & MIPI_DSI_MODE_LPM) {
 		mtk_dsi_clk_hs_mode(dsi, 1);
-	mtk_dsi_start(dsi);
+		if (dsi->slave)
+			mtk_dsi_clk_hs_mode(dsi->slave, 1);
+	}
+	mtk_dsi_video_start(dsi);
 
 	dsi->enabled = true;
 }
@@ -855,6 +952,16 @@ static void mtk_dsi_bridge_mode_set(struct drm_bridge *bridge,
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
 
 	drm_display_mode_to_videomode(adjusted, &dsi->vm);
+
+	if (dsi->slave) {
+		/* each link carries one half of every line, at half the pixel rate */
+		dsi->vm.pixelclock /= 2;
+		dsi->vm.hactive /= 2;
+		dsi->vm.hfront_porch /= 2;
+		dsi->vm.hback_porch /= 2;
+		dsi->vm.hsync_len /= 2;
+		dsi->slave->vm = dsi->vm;
+	}
 }
 
 static void mtk_dsi_bridge_atomic_disable(struct drm_bridge *bridge,
@@ -888,8 +995,11 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		drm_err(drm, "failed to power on dsi\n");
 
 	mtk_dsi_lane_ready(dsi);
-	if (!(dsi->mode_flags & MIPI_DSI_MODE_LPM))
+	if (!(dsi->mode_flags & MIPI_DSI_MODE_LPM)) {
 		mtk_dsi_clk_hs_mode(dsi, 1);
+		if (dsi->slave)
+			mtk_dsi_clk_hs_mode(dsi->slave, 1);
+	}
 }
 
 static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
@@ -906,13 +1016,14 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
 			  const struct drm_display_mode *mode)
 {
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+	int links = dsi->slave ? 2 : 1;
 	int bpp;
 
 	bpp = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (bpp < 0)
 		return MODE_ERROR;
 
-	if (mode->clock * bpp / dsi->lanes > 1500000)
+	if (mode->clock / links * bpp / dsi->lanes > 1500000)
 		return MODE_CLOCK_HIGH;
 
 	return MODE_OK;
@@ -999,33 +1110,58 @@ unsigned int mtk_dsi_encoder_index(struct device *dev)
  * engine to finish its frame. Clearing the start bit or resetting the engine under a
  * running stream leaves the video state machine parked mid-frame, and neither the
  * engine reset nor the block reset clears that: the next command then never starts
- * (busy, command state idle).
+ * (busy, command state idle), and the two links of a pair resume from different lines.
  */
 static void mtk_dsi_stop_inherited_stream(struct mtk_dsi *dsi)
 {
+	struct mtk_dsi *links[] = { dsi, dsi->slave };
+	bool running = false;
+	unsigned int i;
 	u32 val;
 
-	if (clk_prepare_enable(dsi->engine_clk))
-		return;
-	if (clk_prepare_enable(dsi->digital_clk))
-		goto out_engine;
-
-	if ((readl(dsi->regs + DSI_MODE_CTRL) & MODE) &&
-	    (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)) {
-		dev_info(dsi->host.dev, "stopping the video stream left running at handover\n");
-
-		mtk_dsi_set_cmd_mode(dsi);
-		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val, !(val & DSI_BUSY),
-				       100, 100000))
-			dev_warn(dsi->host.dev, "still busy (INTSTA %#x)\n", val);
-
-		writel(0, dsi->regs + DSI_START);
-		writel(0, dsi->regs + DSI_INTSTA);
+	for (i = 0; i < ARRAY_SIZE(links); i++) {
+		if (!links[i])
+			continue;
+		if (clk_prepare_enable(links[i]->engine_clk))
+			return;
+		if (clk_prepare_enable(links[i]->digital_clk)) {
+			clk_disable_unprepare(links[i]->engine_clk);
+			return;
+		}
+		if ((readl(links[i]->regs + DSI_MODE_CTRL) & MODE) &&
+		    (readl(links[i]->regs + DSI_INTSTA) & DSI_BUSY))
+			running = true;
 	}
 
-	clk_disable_unprepare(dsi->digital_clk);
-out_engine:
-	clk_disable_unprepare(dsi->engine_clk);
+	if (running) {
+		dev_info(dsi->host.dev, "stopping the video stream left running at handover\n");
+
+		for (i = 0; i < ARRAY_SIZE(links); i++)
+			if (links[i])
+				mtk_dsi_set_cmd_mode(links[i]);
+
+		for (i = 0; i < ARRAY_SIZE(links); i++)
+			if (links[i] &&
+			    readl_poll_timeout(links[i]->regs + DSI_INTSTA, val,
+					       !(val & DSI_BUSY), 100, 100000))
+				dev_warn(dsi->host.dev, "link %u still busy (INTSTA %#x)\n",
+					 i, val);
+
+		for (i = 0; i < ARRAY_SIZE(links); i++) {
+			if (!links[i])
+				continue;
+			mtk_dsi_mask(links[i], DSI_CON_CTRL, DSI_DUAL_EN, 0);
+			writel(0, links[i]->regs + DSI_START);
+			writel(0, links[i]->regs + DSI_INTSTA);
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(links); i++) {
+		if (!links[i])
+			continue;
+		clk_disable_unprepare(links[i]->digital_clk);
+		clk_disable_unprepare(links[i]->engine_clk);
+	}
 }
 
 static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
@@ -1067,6 +1203,11 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
+	if (dsi->slave) {
+		dsi->slave->lanes = dsi->lanes;
+		dsi->slave->format = dsi->format;
+		dsi->slave->mode_flags = dsi->mode_flags;
+	}
 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 	if (IS_ERR(dsi->next_bridge)) {
 		ret = PTR_ERR(dsi->next_bridge);
@@ -1194,6 +1335,27 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 		return 0;
 }
 
+/* The second link of a pair: same command, completion polled instead of signalled. */
+static int mtk_dsi_slave_send_cmd(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
+{
+	u32 val;
+	int ret;
+
+	mtk_dsi_wait_for_idle(dsi);
+	mtk_dsi_mask(dsi, DSI_INTSTA, CMD_DONE_INT_FLAG, 0);
+	mtk_dsi_cmdq(dsi, msg);
+	mtk_dsi_start(dsi);
+
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val, val & CMD_DONE_INT_FLAG,
+				 20, 2000000);
+	mtk_dsi_mask(dsi, DSI_INTSTA, CMD_DONE_INT_FLAG, 0);
+	if (ret)
+		dev_warn(dsi->host.dev, "second DSI link: command %#04x not sent (INTSTA %#x)\n",
+			 *(const u8 *)msg->tx_buf, val);
+
+	return ret;
+}
+
 static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 				     const struct mipi_dsi_msg *msg)
 {
@@ -1208,8 +1370,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
 	if (dsi_mode & MODE) {
-		mtk_dsi_stop(dsi);
-		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+		ret = mtk_dsi_video_stop(dsi);
 		if (ret)
 			goto restore_dsi_mode;
 	}
@@ -1225,6 +1386,9 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 
 	if (!MTK_DSI_HOST_IS_READ(msg->type)) {
 		recv_cnt = msg->tx_len;
+		/* a dual-link panel takes its commands on both links */
+		if (dsi->slave)
+			ret = mtk_dsi_slave_send_cmd(dsi->slave, msg);
 		goto restore_dsi_mode;
 	}
 
@@ -1257,10 +1421,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		 recv_cnt, *((u8 *)(msg->tx_buf)));
 
 restore_dsi_mode:
-	if (dsi_mode & MODE) {
-		mtk_dsi_set_mode(dsi);
-		mtk_dsi_start(dsi);
-	}
+	if (dsi_mode & MODE)
+		mtk_dsi_video_start(dsi);
 
 	return ret < 0 ? ret : recv_cnt;
 }
@@ -1270,6 +1432,64 @@ static const struct mipi_dsi_host_ops mtk_dsi_ops = {
 	.detach = mtk_dsi_host_detach,
 	.transfer = mtk_dsi_host_transfer,
 };
+
+/*
+ * "mediatek,dual-dsi-slave" names the DSI controller that carries the second half
+ * of a dual-link panel. That node stays disabled: its registers, clocks and PHY
+ * are taken from it and run from here.
+ */
+static int mtk_dsi_slave_init(struct mtk_dsi *dsi)
+{
+	struct device *dev = dsi->host.dev;
+	struct device_node *np;
+	struct mtk_dsi *slave;
+	int ret = 0;
+
+	np = of_parse_phandle(dev->of_node, "mediatek,dual-dsi-slave", 0);
+	if (!np)
+		return 0;
+
+	slave = devm_kzalloc(dev, sizeof(*slave), GFP_KERNEL);
+	if (!slave) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	slave->is_slave = true;
+	slave->dev = dev;
+	slave->host.dev = dev;
+	slave->driver_data = dsi->driver_data;
+	init_waitqueue_head(&slave->irq_wait_queue);
+
+	slave->regs = devm_of_iomap(dev, np, 0, NULL);
+	if (IS_ERR(slave->regs)) {
+		ret = dev_err_probe(dev, PTR_ERR(slave->regs), "second link: no registers\n");
+		goto out;
+	}
+
+	slave->engine_clk = devm_get_clk_from_child(dev, np, "engine");
+	slave->digital_clk = devm_get_clk_from_child(dev, np, "digital");
+	slave->hs_clk = devm_get_clk_from_child(dev, np, "hs");
+	if (IS_ERR(slave->engine_clk) || IS_ERR(slave->digital_clk) || IS_ERR(slave->hs_clk)) {
+		ret = IS_ERR(slave->hs_clk) ? PTR_ERR(slave->hs_clk) :
+		      IS_ERR(slave->engine_clk) ? PTR_ERR(slave->engine_clk) :
+		      PTR_ERR(slave->digital_clk);
+		ret = dev_err_probe(dev, ret, "second link: clocks\n");
+		goto out;
+	}
+
+	slave->phy = devm_of_phy_get(dev, np, "dphy");
+	if (IS_ERR(slave->phy)) {
+		ret = dev_err_probe(dev, PTR_ERR(slave->phy), "second link: MIPI D-PHY\n");
+		goto out;
+	}
+
+	dsi->slave = slave;
+	dev_info(dev, "dual link with %pOF\n", np);
+out:
+	of_node_put(np);
+	return ret;
+}
 
 static int mtk_dsi_probe(struct platform_device *pdev)
 {
@@ -1314,6 +1534,10 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	dsi->host.ops = &mtk_dsi_ops;
 	dsi->host.dev = dev;
+
+	ret = mtk_dsi_slave_init(dsi);
+	if (ret)
+		return ret;
 
 	init_waitqueue_head(&dsi->irq_wait_queue);
 
