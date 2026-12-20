@@ -147,6 +147,17 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 	if (err && rpm_suspend)
 		enable_irq(pvr_dev->irq);
 
+	/*
+	 * A hard reset does not ask the firmware to idle first, so a META
+	 * firmware processor that is still running never lets the Garten
+	 * wrapper report idle. The GPU is power cycled next, so carry on.
+	 */
+	if (err && hard_reset) {
+		drm_warn(from_pvr_device(pvr_dev),
+			 "FW did not stop (%d), resetting anyway\n", err);
+		err = 0;
+	}
+
 	return err;
 }
 
@@ -546,16 +557,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 	}
 
 	/* Disable IRQs for the duration of the reset. */
-	if (hard_reset) {
-		disable_irq(pvr_dev->irq);
-	} else {
-		/*
-		 * Soft reset is triggered as a response to a FW command to the Host and is
-		 * processed from the threaded IRQ handler. This code cannot (nor needs to)
-		 * wait for any IRQ processing to complete.
-		 */
-		disable_irq_nosync(pvr_dev->irq);
-	}
+	disable_irq(pvr_dev->irq);
 
 	do {
 		if (hard_reset) {

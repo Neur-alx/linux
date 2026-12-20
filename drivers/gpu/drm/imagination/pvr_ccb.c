@@ -143,7 +143,8 @@ process_fwccb_command(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *c
 
 	switch (cmd->cmd_type) {
 	case ROGUE_FWIF_FWCCB_CMD_REQUEST_GPU_RESTART:
-		pvr_power_reset(pvr_dev, false);
+		/* A hard reset waits for this handler with reset_sem held. */
+		queue_work(pvr_dev->sched_wq, &pvr_dev->fw_restart_work);
 		break;
 
 	case ROGUE_FWIF_FWCCB_CMD_FREELISTS_RECONSTRUCTION:
@@ -165,6 +166,11 @@ process_fwccb_command(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *c
 	case ROGUE_FWIF_FWCCB_CMD_CONTEXT_RESET_NOTIFICATION:
 		pvr_dump_context_reset_notification(pvr_dev,
 						    &cmd->cmd_data.cmd_context_reset_notification);
+		break;
+
+	case ROGUE_FWIF_FWCCB_CMD_CONTEXT_FW_PF_NOTIFICATION:
+		drm_err(drm_dev, "Firmware page fault at address 0x%llx\n",
+			cmd->cmd_data.cmd_fw_pagefault.fw_fault_addr);
 		break;
 
 	default:

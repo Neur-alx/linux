@@ -1480,6 +1480,9 @@ static void pvr_remove(struct platform_device *plat_dev)
 	if (!pvr_dev->lost)
 		drm_dev_unplug(drm_dev);
 
+	/* Let finished jobs be released. */
+	flush_workqueue(pvr_dev->sched_wq);
+
 	WARN_ON(!xa_empty(&pvr_dev->job_ids));
 	WARN_ON(!xa_empty(&pvr_dev->free_list_ids));
 
