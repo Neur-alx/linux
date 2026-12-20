@@ -1080,7 +1080,6 @@
 		reset-gpios = <&pio 33 GPIO_ACTIVE_HIGH>;
 		clocks = <&topckgen CLK_TOP_I2S1_M_SEL>;
 		clock-names = "mclk";
-		realtek,dmic1-data-pin = <2>;
 		realtek,jd-src = <1>;
 	};
 

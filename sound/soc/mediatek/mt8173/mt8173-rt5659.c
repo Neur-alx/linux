@@ -20,8 +20,9 @@ static const struct snd_soc_dapm_route mt8173_rt5659_routes[] = {
 	{"Speaker", NULL, "Right OUT"},
 	{"Headphone", NULL, "HPOL"},
 	{"Headphone", NULL, "HPOR"},
-	{"DMIC L1", NULL, "Int Mic"},
-	{"DMIC R1", NULL, "Int Mic"},
+	{"IN3P", NULL, "Int Mic"},
+	{"IN3N", NULL, "Int Mic"},
+	{"Int Mic", NULL, "MICBIAS2"},
 	{"IN1P", NULL, "Headset Mic"},
 	{"IN1N", NULL, "Headset Mic"},
 };
