@@ -111,13 +111,18 @@ struct mtk_cpu_pwr {
 
 /*
  * Indexed by the core's aff0. The PWR_CON offsets are not contiguous, hence
- * the table. MT8173 is two A53s and two A72s, so the SPM's CA7_CPU2 and
- * CA7_CPU3 registers describe cores this SoC does not have and are omitted.
+ * the table. MT8173 is two A53s and two A72s; MT8176 (Xiaomi Mi Pad 3) has four
+ * A53s and uses the SPM's CA7_CPU2 and CA7_CPU3 registers too (offsets and status
+ * bits from the vendor mtcmos.h).
  */
 static const struct mtk_cpu_pwr mt8173_ca7_pwr[] = {
 	{ .pwr_con = 0x200, .l1_pdn = 0x25c, .status = BIT(9)  },
 	{ .pwr_con = 0x218, .l1_pdn = 0x264, .status = BIT(10) },
+	{ .pwr_con = 0x21c, .l1_pdn = 0x26c, .status = BIT(11) },
+	{ .pwr_con = 0x220, .l1_pdn = 0x274, .status = BIT(12) },
 };
+
+#define MT8176_CA7_CORES	4
 
 static struct regmap *spm_regmap;
 
@@ -314,7 +319,9 @@ static int mtk_cpu_mtcmos_check(unsigned int cluster, unsigned int core)
 	if (!spm_regmap)
 		return -ENODEV;
 
-	if (cluster >= 2 || core >= MT8173_CORES_PER_CLUSTER)
+	if (cluster >= 2)
+		return -EINVAL;
+	if (core >= (cluster == 0 ? MT8176_CA7_CORES : MT8173_CORES_PER_CLUSTER))
 		return -EINVAL;
 
 	return 0;
@@ -433,7 +440,7 @@ int mtk_cpu_mtcmos_init(void)
  * cpu nodes once, because of_cpu_device_node_get() works before the CPU
  * devices exist -- it falls back to matching cpu_logical_map().
  */
-#define MTK_CPU_MTCMOS_MAX_CPUS	4
+#define MTK_CPU_MTCMOS_MAX_CPUS	8
 
 static struct {
 	u8 cluster;
@@ -508,7 +515,8 @@ static int __init mtk_cpu_mtcmos_register_up(void)
 {
 	int ret;
 
-	if (!of_machine_is_compatible("amazon,suez"))
+	if (!of_machine_is_compatible("amazon,suez") &&
+	    !of_machine_is_compatible("xiaomi,cappu"))
 		return 0;
 
 	ret = mtk_cpu_mtcmos_init();
