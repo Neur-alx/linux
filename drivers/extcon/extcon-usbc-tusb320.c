@@ -48,6 +48,9 @@
 #define TUSB320_REGA_MODE_SELECT_SHIFT		4
 #define TUSB320_REGA_MODE_SELECT_MASK		0x3
 
+#define TUSB320_REG45				0x45
+#define TUSB320_REG45_DISABLE_RD_RP		BIT(2)
+
 #define TUSB320L_REGA0_REVISION			0xa0
 
 enum tusb320_attached_state {
@@ -513,6 +516,7 @@ static int tusb320_probe(struct i2c_client *client)
 	struct tusb320_priv *priv;
 	const void *match_data;
 	unsigned int revision;
+	unsigned int reg45;
 	int ret;
 	u32 irq_trigger_type = IRQF_TRIGGER_FALLING;
 	struct irq_data *irq_d;
@@ -562,7 +566,21 @@ static int tusb320_probe(struct i2c_client *client)
 	ret = tusb320_reset(priv);
 	if (ret)
 		dev_warn(priv->dev, "failed to reset chip: %d\n", ret);
-	else
+
+	/*
+	 * Ensure CC terminations are enabled (some stock kernels leave
+	 * DISABLE_RD_RP set across reboot, stalling USB-C-to-C VBUS).
+	 */
+	if (!regmap_read(priv->regmap, TUSB320_REG45, &reg45) &&
+	    (reg45 & TUSB320_REG45_DISABLE_RD_RP)) {
+		if (regmap_update_bits(priv->regmap, TUSB320_REG45,
+				       TUSB320_REG45_DISABLE_RD_RP, 0))
+			dev_warn(priv->dev, "failed to clear DISABLE_RD_RP\n");
+		else
+			dev_info(priv->dev, "cleared DISABLE_RD_RP in reg 0x45\n");
+	}
+
+	if (!ret)
 		/*
 		 * State and polarity might change after a reset, so update
 		 * them again and make sure the interrupt status bit is cleared.
