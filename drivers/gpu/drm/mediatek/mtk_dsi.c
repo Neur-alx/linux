@@ -6,6 +6,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/of.h>
@@ -322,10 +323,19 @@ static void mtk_dsi_clk_ulp_mode_enter(struct mtk_dsi *dsi)
 	mtk_dsi_mask(dsi, DSI_PHY_LCCON, LC_ULPM_EN, 0);
 }
 
+/*
+ * Leaving ULPS takes the wake-up request held for T_WAKEUP (1 ms in the D-PHY
+ * specification). Dropped at once, as this used to be, lanes of an MT8173-class
+ * controller that really are in ULPS stay there, and an LP command then never
+ * completes: the engine stays busy (reproduced by hand on an MT8176).
+ */
+#define MTK_DSI_ULPS_WAKEUP_US	1500
+
 static void mtk_dsi_clk_ulp_mode_leave(struct mtk_dsi *dsi)
 {
 	mtk_dsi_mask(dsi, DSI_PHY_LCCON, LC_ULPM_EN, 0);
 	mtk_dsi_mask(dsi, DSI_PHY_LCCON, LC_WAKEUP_EN, LC_WAKEUP_EN);
+	usleep_range(MTK_DSI_ULPS_WAKEUP_US, 2 * MTK_DSI_ULPS_WAKEUP_US);
 	mtk_dsi_mask(dsi, DSI_PHY_LCCON, LC_WAKEUP_EN, 0);
 }
 
@@ -339,6 +349,7 @@ static void mtk_dsi_lane0_ulp_mode_leave(struct mtk_dsi *dsi)
 {
 	mtk_dsi_mask(dsi, DSI_PHY_LD0CON, LD0_ULPM_EN, 0);
 	mtk_dsi_mask(dsi, DSI_PHY_LD0CON, LD0_WAKEUP_EN, LD0_WAKEUP_EN);
+	usleep_range(MTK_DSI_ULPS_WAKEUP_US, 2 * MTK_DSI_ULPS_WAKEUP_US);
 	mtk_dsi_mask(dsi, DSI_PHY_LD0CON, LD0_WAKEUP_EN, 0);
 }
 
