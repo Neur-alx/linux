@@ -68,7 +68,7 @@ static int mt6323_pwrc_probe(struct platform_device *pdev)
 
 	ret = devm_register_sys_off_handler(pwrc->dev,
 					    SYS_OFF_MODE_POWER_OFF,
-					    SYS_OFF_PRIO_DEFAULT,
+					    SYS_OFF_PRIO_HIGH,
 					    mt6323_do_pwroff,
 					    pwrc);
 	if (ret)
@@ -79,6 +79,7 @@ static int mt6323_pwrc_probe(struct platform_device *pdev)
 
 static const struct of_device_id mt6323_pwrc_dt_match[] = {
 	{ .compatible = "mediatek,mt6323-pwrc" },
+	{ .compatible = "mediatek,mt6397-pwrc" },
 	{},
 };
 MODULE_DEVICE_TABLE(of, mt6323_pwrc_dt_match);
