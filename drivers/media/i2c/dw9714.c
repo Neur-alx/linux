@@ -33,11 +33,29 @@
 #define DW9714_DEFAULT_S 0x0
 #define DW9714_VAL(data, s) ((data) << 4 | (s))
 
+/* DW9763 register map (shares 7-bit I2C addr 0x0e on some boards) */
+#define DW9763_ID_REG		0x00
+#define DW9763_IC_INFO		0xf9
+#define DW9763_CTRL_REG		0x02
+#define DW9763_PD_OFF		0x00
+#define DW9763_PD_EN		0x01
+#define DW9763_AAC_EN		0x02
+#define DW9763_MSB_REG		0x03
+#define DW9763_LSB_REG		0x04
+#define DW9763_AAC_PRESC_REG	0x06
+#define DW9763_AAC3_PRESC1	0x41
+
+static int default_pos = 400;
+module_param(default_pos, int, 0644);
+MODULE_PARM_DESC(default_pos, "Default focus position (0-1023, default 400)");
+
 /* dw9714 device structure */
 struct dw9714_device {
 	struct v4l2_ctrl_handler ctrls_vcm;
 	struct v4l2_subdev sd;
 	u16 current_val;
+	bool dw9763_checked;
+	bool is_dw9763;
 	struct regulator *vcc;
 	struct gpio_desc *powerdown_gpio;
 };
@@ -52,6 +70,11 @@ static inline struct dw9714_device *sd_to_dw9714_vcm(struct v4l2_subdev *subdev)
 	return container_of(subdev, struct dw9714_device, sd);
 }
 
+static bool dw9714_is_bus_down(int ret)
+{
+	return ret == -EIO || ret == -ENXIO || ret == -ETIMEDOUT;
+}
+
 static int dw9714_i2c_write(struct i2c_client *client, u16 data)
 {
 	int ret;
@@ -59,19 +82,92 @@ static int dw9714_i2c_write(struct i2c_client *client, u16 data)
 
 	ret = i2c_master_send(client, (const char *)&val, sizeof(val));
 	if (ret != sizeof(val)) {
-		dev_err(&client->dev, "I2C write fail\n");
-		return -EIO;
+		dev_dbg(&client->dev, "I2C write fail: %d\n", ret);
+		return ret < 0 ? ret : -EIO;
 	}
 	return 0;
+}
+
+static int dw9714_detect_chip(struct dw9714_device *dw9714_dev)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
+	int id;
+
+	id = i2c_smbus_read_byte_data(client, DW9763_ID_REG);
+	if (id < 0)
+		return id;
+
+	dw9714_dev->dw9763_checked = true;
+	if (id == DW9763_IC_INFO) {
+		dw9714_dev->is_dw9763 = true;
+		dev_info(&client->dev, "detected DW9763 VCM (IcInfo=0x%02x)\n",
+			 id);
+	}
+
+	return 0;
+}
+
+static int dw9714_write_pos(struct dw9714_device *dw9714_dev, u16 val)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
+	int ret;
+
+	if (dw9714_dev->is_dw9763) {
+		val &= DW9714_MAX_FOCUS_POS;
+		ret = i2c_smbus_write_byte_data(client, DW9763_MSB_REG,
+						(val >> 8) & 0x03);
+		if (ret)
+			return ret;
+		return i2c_smbus_write_byte_data(client, DW9763_LSB_REG,
+						 val & 0xff);
+	}
+
+	return dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
+}
+
+static int dw9714_dw9763_init(struct dw9714_device *dw9714_dev)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
+	int ret;
+
+	ret = i2c_smbus_write_byte_data(client, DW9763_CTRL_REG, DW9763_PD_OFF);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+
+	ret = i2c_smbus_write_byte_data(client, DW9763_CTRL_REG, DW9763_AAC_EN);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+
+	return i2c_smbus_write_byte_data(client, DW9763_AAC_PRESC_REG,
+					 DW9763_AAC3_PRESC1);
 }
 
 static int dw9714_t_focus_vcm(struct dw9714_device *dw9714_dev, u16 val)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
+	int ret;
 
 	dw9714_dev->current_val = val;
 
-	return dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
+	if (pm_runtime_get_if_in_use(&client->dev) <= 0)
+		return 0;
+
+	if (!dw9714_dev->dw9763_checked)
+		dw9714_detect_chip(dw9714_dev);
+
+	if (dw9714_dev->is_dw9763) {
+		int ctrl_reg = i2c_smbus_read_byte_data(client, DW9763_CTRL_REG);
+
+		if (ctrl_reg != DW9763_AAC_EN)
+			dw9714_dw9763_init(dw9714_dev);
+	}
+
+	ret = dw9714_write_pos(dw9714_dev, val);
+	pm_runtime_put(&client->dev);
+
+	return ret;
 }
 
 static int dw9714_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -126,11 +222,14 @@ static int dw9714_init_controls(struct dw9714_device *dev_vcm)
 {
 	struct v4l2_ctrl_handler *hdl = &dev_vcm->ctrls_vcm;
 	const struct v4l2_ctrl_ops *ops = &dw9714_vcm_ctrl_ops;
+	int def = clamp(default_pos, 0, DW9714_MAX_FOCUS_POS);
+
+	dev_vcm->current_val = def;
 
 	v4l2_ctrl_handler_init(hdl, 1);
 
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
-			  0, DW9714_MAX_FOCUS_POS, DW9714_FOCUS_STEPS, 0);
+			  0, DW9714_MAX_FOCUS_POS, DW9714_FOCUS_STEPS, def);
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
@@ -249,17 +348,35 @@ static int __maybe_unused dw9714_vcm_suspend(struct device *dev)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct dw9714_device *dw9714_dev = sd_to_dw9714_vcm(sd);
 	int ret, val;
+	bool bus_down = false;
 
 	if (pm_runtime_suspended(&client->dev))
 		return 0;
 
-	for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
-	     val >= 0; val -= DW9714_CTRL_STEPS) {
-		ret = dw9714_i2c_write(client,
-				       DW9714_VAL(val, DW9714_DEFAULT_S));
-		if (ret)
-			dev_err_once(dev, "%s I2C failure: %d", __func__, ret);
-		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
+	/* Skip I2C writes if the shared bus pull-up hasn't been seen live yet. */
+	if (dw9714_dev->dw9763_checked) {
+		for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
+		     val >= 0; val -= DW9714_CTRL_STEPS) {
+			ret = dw9714_write_pos(dw9714_dev, val);
+			if (ret) {
+				if (dw9714_is_bus_down(ret))
+					dev_dbg(dev, "%s I2C unavailable: %d\n",
+						__func__, ret);
+				else
+					dev_err_once(dev, "%s I2C failure: %d",
+						     __func__, ret);
+				bus_down = true;
+				break;
+			}
+			usleep_range(DW9714_CTRL_DELAY_US,
+				     DW9714_CTRL_DELAY_US + 10);
+		}
+
+		if (dw9714_dev->is_dw9763 && !bus_down) {
+			i2c_smbus_write_byte_data(client, DW9763_CTRL_REG,
+						  DW9763_PD_EN);
+			usleep_range(1000, 1200);
+		}
 	}
 
 	ret = dw9714_power_down(dw9714_dev);
@@ -291,14 +408,41 @@ static int __maybe_unused dw9714_vcm_resume(struct device *dev)
 		return ret;
 	}
 
-	for (val = dw9714_dev->current_val % DW9714_CTRL_STEPS;
-	     val < dw9714_dev->current_val + DW9714_CTRL_STEPS - 1;
-	     val += DW9714_CTRL_STEPS) {
-		ret = dw9714_i2c_write(client,
-				       DW9714_VAL(val, DW9714_DEFAULT_S));
-		if (ret)
-			dev_err_ratelimited(dev, "%s I2C failure: %d",
+	if (!dw9714_dev->dw9763_checked) {
+		ret = dw9714_detect_chip(dw9714_dev);
+		if (ret && dw9714_is_bus_down(ret)) {
+			dev_dbg(dev, "%s I2C unavailable (bus unpowered): %d\n",
+				__func__, ret);
+			return 0;
+		}
+	}
+
+	if (dw9714_dev->is_dw9763) {
+		ret = dw9714_dw9763_init(dw9714_dev);
+		if (ret) {
+			if (dw9714_is_bus_down(ret)) {
+				dev_dbg(dev, "%s DW9763 init deferred: %d\n",
+					__func__, ret);
+				return 0;
+			}
+			dev_err_ratelimited(dev, "%s DW9763 init failure: %d",
 					    __func__, ret);
+		}
+	}
+
+	for (val = dw9714_dev->current_val % DW9714_CTRL_STEPS;
+	     val <= dw9714_dev->current_val;
+	     val += DW9714_CTRL_STEPS) {
+		ret = dw9714_write_pos(dw9714_dev, val);
+		if (ret) {
+			if (dw9714_is_bus_down(ret))
+				dev_dbg(dev, "%s I2C unavailable: %d\n",
+					__func__, ret);
+			else
+				dev_err_ratelimited(dev, "%s I2C failure: %d",
+						    __func__, ret);
+			break;
+		}
 		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
 	}
 
