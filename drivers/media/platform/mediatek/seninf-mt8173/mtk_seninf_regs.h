@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * MediaTek MT8173 sensor interface (seninf) registers
+ */
+
+#ifndef __MTK_SENINF_REGS_H__
+#define __MTK_SENINF_REGS_H__
+
+#include <linux/bits.h>
+
+#define SENINF_TOP_CTRL				0x0000
+#define SENINF_TOP_CTRL_SENINF1_PCLK_EN		BIT(10)
+#define SENINF_TOP_CTRL_SENINF2_PCLK_EN		BIT(11)
+
+#define SENINF_TOP_MUX_CTRL			0x0008
+#define SENINF_TOP_MUX_CTRL_USED		GENMASK(15, 0)
+#define SENINF_TOP_MUX_CTRL_SRC_SEL(mux)	(GENMASK(3, 0) << (4 * (mux)))
+#define SENINF_TOP_MUX_CTRL_SRC(mux, port)	((port) << (4 * (mux)))
+
+/*
+ * Per-port register blocks: SENINF1 at 0x100, SENINF2 at 0x500, SENINF3 at
+ * 0x900, SENINF4 at 0xd00. Offsets below are relative to the block. SENINF4
+ * has no CSI-2 receiver, TG (MCLK) registers exist for blocks 0..2.
+ */
+#define SENINF_PORT_BASE(n)			(0x0100 + 0x0400 * (n))
+#define SENINF_PORT_REG(n, reg)			(SENINF_PORT_BASE(n) + (reg))
+
+#define SENINF_CTRL				0x000
+#define SENINF_CTRL_SENINF_EN			BIT(0)
+#define SENINF_CTRL_SRC_SEL			GENMASK(15, 12)
+#define SENINF_CTRL_PAD2CAM_DATA_SEL		GENMASK(30, 28)
+
+#define SENINF_SRC_SEL_NCSI2			8
+#define SENINF_PAD2CAM_DATA_RAW			0
+
+#define SENINF_MUX_CTRL				0x020
+#define SENINF_MUX_CTRL_MUX_SW_RST		BIT(0)
+#define SENINF_MUX_CTRL_IRQ_SW_RST		BIT(1)
+#define SENINF_MUX_CTRL_PIX_SEL			BIT(8)
+#define SENINF_MUX_CTRL_VSYNC_POL		BIT(9)
+#define SENINF_MUX_CTRL_HSYNC_POL		BIT(10)
+#define SENINF_MUX_CTRL_SRC_SEL			GENMASK(15, 12)
+#define SENINF_MUX_CTRL_FIFO_PUSH_EN		GENMASK(21, 16)
+#define SENINF_MUX_CTRL_FIFO_FLUSH_EN		GENMASK(27, 22)
+#define SENINF_MUX_CTRL_FIFO_FULL_WR_EN		GENMASK(29, 28)
+#define SENINF_MUX_CTRL_MUX_EN			BIT(31)
+/* Bits the stock read-modify-write leaves as found */
+#define SENINF_MUX_CTRL_KEEP			(BIT(30) | BIT(11) | GENMASK(7, 0))
+#define SENINF_MUX_CTRL_SW_RST			(SENINF_MUX_CTRL_MUX_SW_RST | \
+						 SENINF_MUX_CTRL_IRQ_SW_RST)
+
+/* Raw MIPI, non-JPEG: stock values */
+#define SENINF_MUX_FIFO_PUSH_EN_RAW		0x3f
+#define SENINF_MUX_FIFO_FLUSH_EN_RAW		0x3b
+#define SENINF_MUX_FIFO_FULL_WR_EN_RAW		1
+
+#define SENINF_MUX_INT				0x028
+#define SENINF_MUX_INT_OVERRUN			BIT(0)
+#define SENINF_MUX_INT_CRCERR			BIT(1)
+#define SENINF_MUX_INT_FSMERR			BIT(2)
+#define SENINF_MUX_INT_VSIZEERR			BIT(3)
+#define SENINF_MUX_INT_HSIZEERR			BIT(4)
+#define SENINF_MUX_INT_SENSOR_VSIZEERR		BIT(5)
+#define SENINF_MUX_INT_SENSOR_HSIZEERR		BIT(6)
+
+#define SENINF_TG_PH_CNT			0x100
+#define SENINF_TG_PH_CNT_TGCLK_SEL		GENMASK(1, 0)
+#define SENINF_TG_PH_CNT_CLKFL_POL		BIT(2)
+#define SENINF_TG_PH_CNT_PAD_PCLK_INV		BIT(6)
+#define SENINF_TG_PH_CNT_CLKPOL			BIT(28)
+#define SENINF_TG_PH_CNT_MCLK_EN		BIT(29)
+#define SENINF_TG_PH_CNT_PCEN			BIT(31)
+
+#define SENINF_TG_SEN_CK			0x104
+#define SENINF_TG_SEN_CK_CLKFL			GENMASK(5, 0)
+#define SENINF_TG_SEN_CK_CLKRS			GENMASK(13, 8)
+#define SENINF_TG_SEN_CK_CLKCNT			GENMASK(21, 16)
+
+#define MIPI_RX_CON38				0x238
+#define MIPI_RX_CON38_CAL_SW_CTRL		BIT(0)
+#define MIPI_RX_CON38_CAL_START			BIT(2)
+
+#define MIPI_RX_CON3C				0x23c
+#define MIPI_RX_CON3C_CAL_VAL			0x00001541
+
+#define MIPI_RX_CON44				0x244
+#define MIPI_RX_CON44_CAL_STATUS		(BIT(16) | BIT(0))
+
+#define MIPI_RX_CON48				0x248
+#define MIPI_RX_CON48_CAL_STATUS		(BIT(8) | BIT(0))
+
+/* Old CSI2 receiver, unused but cleared on power-down as stock does */
+#define SENINF_CSI2_CTRL			0x260
+#define SENINF_CSI2_CTRL_LANE_EN		GENMASK(4, 0)
+
+#define SENINF_NCSI2_CTL			0x2a0
+#define SENINF_NCSI2_CTL_DATA_LANE_EN		GENMASK(3, 0)
+#define SENINF_NCSI2_CTL_CLOCK_LANE_EN		BIT(4)
+#define SENINF_NCSI2_CTL_HSRX_DET_EN		BIT(7)
+#define SENINF_NCSI2_CTL_ED_SEL			BIT(16)
+#define SENINF_NCSI2_CTL_BIT26			BIT(26)
+
+#define SENINF_NCSI2_LNRD_TIMING		0x2a8
+#define SENINF_NCSI2_LNRD_TIMING_DATA_SETTLE	GENMASK(15, 8)
+
+#define SENINF_NCSI2_INT_EN			0x2b0
+#define SENINF_NCSI2_INT_EN_ALL			0x80007fff
+
+#define SENINF_NCSI2_INT_STATUS			0x2b4
+#define SENINF_NCSI2_INT_STATUS_ERR		0x00000fb8
+
+#define SENINF_NCSI2_DGB_SEL			0x2b8
+#define SENINF_NCSI2_DGB_SEL_PKT		0x12
+
+#define SENINF_NCSI2_DBG_PORT			0x2bc
+
+#define SENINF_NCSI2_HSRX_DBG			0x2d8
+#define SENINF_NCSI2_HSRX_DBG_DATA_LANE(n)	BIT(n)
+#define SENINF_NCSI2_HSRX_DBG_CLK_LANE		BIT(4)
+
+#endif /* __MTK_SENINF_REGS_H__ */

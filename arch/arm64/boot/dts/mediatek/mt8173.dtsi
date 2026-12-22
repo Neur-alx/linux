@@ -572,6 +572,7 @@
 			clocks = <&topckgen CLK_TOP_SCP_SEL>;
 			clock-names = "main";
 			memory-region = <&vpu_dma_reserved>;
+			mediatek,scpsys = <&scpsys>;
 		};
 
 		sysirq: interrupt-controller@10200620 {
@@ -658,6 +659,31 @@
 			clocks = <&clk26m>;
 			clock-output-names = "mipi_tx1_pll";
 			#clock-cells = <0>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		csi0_phy: phy@10217000 {
+			compatible = "mediatek,mt8173-mipi-csi-rx-phy";
+			reg = <0 0x10217000 0 0x1000>;
+			num-lanes = <4>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		csi1_phy: phy@10218000 {
+			compatible = "mediatek,mt8173-mipi-csi-rx-phy";
+			reg = <0 0x10218000 0 0x1000>;
+			num-lanes = <4>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		/* clock lane and two data lanes only */
+		csi2_phy: phy@10219000 {
+			compatible = "mediatek,mt8173-mipi-csi-rx-phy";
+			reg = <0 0x10219000 0 0x1000>;
+			num-lanes = <2>;
 			#phy-cells = <0>;
 			status = "disabled";
 		};
@@ -1409,6 +1435,176 @@
 			clocks = <&imgsys CLK_IMG_LARB2_SMI>,
 				 <&imgsys CLK_IMG_LARB2_SMI>;
 			clock-names = "apb", "smi";
+		};
+
+		seninf: seninf@15008000 {
+			compatible = "mediatek,mt8173-seninf";
+			reg = <0 0x15008000 0 0x1000>;
+			clocks = <&imgsys CLK_IMG_CAM_SMI>,
+				 <&imgsys CLK_IMG_CAM_CAM>,
+				 <&imgsys CLK_IMG_SEN_TG>,
+				 <&imgsys CLK_IMG_SEN_CAM>,
+				 <&topckgen CLK_TOP_CAMTG_SEL>;
+			clock-names = "cam_smi", "cam_cam", "sen_tg", "sen_cam",
+				      "camtg";
+			assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+			assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D26>;
+			power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
+			phys = <&csi0_phy>, <&csi1_phy>, <&csi2_phy>;
+			phy-names = "csi0", "csi1", "csi2";
+			#clock-cells = <1>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				seninf_csi0: port@0 {
+					reg = <0>;
+				};
+
+				seninf_csi1: port@1 {
+					reg = <1>;
+				};
+
+				seninf_csi2: port@2 {
+					reg = <2>;
+				};
+
+				/* mux 1 and mux 2 feed the pass-1 TG1 and TG2 */
+				seninf_mux1: port@3 {
+					reg = <3>;
+				};
+
+				seninf_mux2: port@4 {
+					reg = <4>;
+				};
+
+				seninf_mux3: port@5 {
+					reg = <5>;
+
+					seninf_mux3_out: endpoint {
+						remote-endpoint = <&camsv0_in>;
+					};
+				};
+
+				seninf_mux4: port@6 {
+					reg = <6>;
+
+					seninf_mux4_out: endpoint {
+						remote-endpoint = <&camsv1_in>;
+					};
+				};
+			};
+		};
+
+		/*
+		 * The IMGO_SV DMA registers of both CAMSV units sit in the first
+		 * unit's page (0x15009208 and 0x15009228), so the "camsv" window of
+		 * camsv0 covers the "dma" windows of both.
+		 *
+		 * The larb2 port of the CAMSV DMA is unknown: claiming every larb2
+		 * port makes a write through an unknown port fault in the IOMMU
+		 * instead of reaching physical memory.
+		 */
+		camsv0: camsv@15009000 {
+			compatible = "mediatek,mt8173-camsv";
+			reg = <0 0x15009000 0 0x800>,
+			      <0 0x15009208 0 0x20>;
+			reg-names = "camsv", "dma";
+			interrupts = <GIC_SPI 214 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&imgsys CLK_IMG_CAM_SV>,
+				 <&imgsys CLK_IMG_CAM_SMI>,
+				 <&imgsys CLK_IMG_SEN_TG>,
+				 <&imgsys CLK_IMG_SEN_CAM>;
+			clock-names = "cam_sv", "cam_smi", "sen_tg", "sen_cam";
+			power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
+			mediatek,larb = <&larb2>;
+			iommus = <&iommu M4U_PORT_IMGO>,
+				 <&iommu M4U_PORT_RRZO>,
+				 <&iommu M4U_PORT_AAO>,
+				 <&iommu M4U_PORT_LCSO>,
+				 <&iommu M4U_PORT_ESFKO>,
+				 <&iommu M4U_PORT_IMGO_D>,
+				 <&iommu M4U_PORT_LSCI>,
+				 <&iommu M4U_PORT_LSCI_D>,
+				 <&iommu M4U_PORT_BPCI>,
+				 <&iommu M4U_PORT_BPCI_D>,
+				 <&iommu M4U_PORT_UFDI>,
+				 <&iommu M4U_PORT_IMGI>,
+				 <&iommu M4U_PORT_IMG2O>,
+				 <&iommu M4U_PORT_IMG3O>,
+				 <&iommu M4U_PORT_VIPI>,
+				 <&iommu M4U_PORT_VIP2I>,
+				 <&iommu M4U_PORT_VIP3I>,
+				 <&iommu M4U_PORT_LCEI>,
+				 <&iommu M4U_PORT_RB>,
+				 <&iommu M4U_PORT_RP>,
+				 <&iommu M4U_PORT_WR>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv0_in: endpoint {
+						remote-endpoint = <&seninf_mux3_out>;
+					};
+				};
+			};
+		};
+
+		camsv1: camsv@15009800 {
+			compatible = "mediatek,mt8173-camsv";
+			reg = <0 0x15009800 0 0x800>,
+			      <0 0x15009228 0 0x20>;
+			reg-names = "camsv", "dma";
+			interrupts = <GIC_SPI 215 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&imgsys CLK_IMG_CAM_SV>,
+				 <&imgsys CLK_IMG_CAM_SMI>,
+				 <&imgsys CLK_IMG_SEN_TG>,
+				 <&imgsys CLK_IMG_SEN_CAM>;
+			clock-names = "cam_sv", "cam_smi", "sen_tg", "sen_cam";
+			power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
+			mediatek,larb = <&larb2>;
+			iommus = <&iommu M4U_PORT_IMGO>,
+				 <&iommu M4U_PORT_RRZO>,
+				 <&iommu M4U_PORT_AAO>,
+				 <&iommu M4U_PORT_LCSO>,
+				 <&iommu M4U_PORT_ESFKO>,
+				 <&iommu M4U_PORT_IMGO_D>,
+				 <&iommu M4U_PORT_LSCI>,
+				 <&iommu M4U_PORT_LSCI_D>,
+				 <&iommu M4U_PORT_BPCI>,
+				 <&iommu M4U_PORT_BPCI_D>,
+				 <&iommu M4U_PORT_UFDI>,
+				 <&iommu M4U_PORT_IMGI>,
+				 <&iommu M4U_PORT_IMG2O>,
+				 <&iommu M4U_PORT_IMG3O>,
+				 <&iommu M4U_PORT_VIPI>,
+				 <&iommu M4U_PORT_VIP2I>,
+				 <&iommu M4U_PORT_VIP3I>,
+				 <&iommu M4U_PORT_LCEI>,
+				 <&iommu M4U_PORT_RB>,
+				 <&iommu M4U_PORT_RP>,
+				 <&iommu M4U_PORT_WR>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv1_in: endpoint {
+						remote-endpoint = <&seninf_mux4_out>;
+					};
+				};
+			};
 		};
 
 		vdecsys: clock-controller@16000000 {

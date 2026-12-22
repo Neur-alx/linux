@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_CAMSV_MT8173
+	tristate "MediaTek MT8173 CAMSV camera capture driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on VIDEO_DEV && OF && PM
+	depends on MTK_IOMMU || COMPILE_TEST
+	select MEDIA_CONTROLLER
+	select V4L2_ASYNC
+	select VIDEO_V4L2_SUBDEV_API
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Support for the CAMSV capture units of the MediaTek MT8173 SoC.
+	  CAMSV writes the raw stream of a seninf mux to memory without
+	  image processing. Each unit appears as a subdevice and a video
+	  capture node in the media graph owned by the seninf driver.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-camsv-mt8173.

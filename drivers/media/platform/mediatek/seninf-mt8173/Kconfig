@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_SENINF_MT8173
+	tristate "MediaTek MT8173 sensor interface driver"
+	depends on V4L_PLATFORM_DRIVERS && VIDEO_DEV
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF && PM && COMMON_CLK
+	select GENERIC_PHY
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  Support for the sensor interface (seninf) of the MediaTek MT8173
+	  camera subsystem: the MIPI CSI-2 receivers, the muxes feeding the
+	  capture units, and the sensor master clocks.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-seninf-mt8173.
