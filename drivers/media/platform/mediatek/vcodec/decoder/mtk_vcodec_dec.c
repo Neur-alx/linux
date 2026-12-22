@@ -5,7 +5,6 @@
  *         Tiffany Lin <tiffany.lin@mediatek.com>
  */
 
-#include <linux/sizes.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
@@ -90,6 +89,7 @@ static int stateful_decoder_cmd(struct file *file, void *priv, struct v4l2_decod
 {
 	struct mtk_vcodec_dec_ctx *ctx = file_to_dec_ctx(file);
 	struct vb2_queue *src_vq, *dst_vq;
+	bool schedule = false;
 	int ret;
 
 	ret = stateful_try_decoder_cmd(file, priv, cmd);
@@ -99,31 +99,58 @@ static int stateful_decoder_cmd(struct file *file, void *priv, struct v4l2_decod
 	mtk_v4l2_vdec_dbg(1, ctx, "decoder cmd=%u", cmd->cmd);
 	dst_vq = v4l2_m2m_get_vq(ctx->m2m_ctx,
 				V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+
+	/* the worker ends a drain under ctx->lock: is_flushing and has_stopped */
+	mutex_lock(&ctx->lock);
+
+	/* START or STOP cannot be given while a drain is in progress */
+	if (ctx->is_flushing) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	switch (cmd->cmd) {
 	case V4L2_DEC_CMD_STOP:
 		src_vq = v4l2_m2m_get_vq(ctx->m2m_ctx,
 				V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 		if (!vb2_is_streaming(src_vq)) {
 			mtk_v4l2_vdec_dbg(1, ctx, "Output stream is off. No need to flush.");
-			return 0;
+			break;
 		}
 		if (!vb2_is_streaming(dst_vq)) {
 			mtk_v4l2_vdec_dbg(1, ctx, "Capture stream is off. No need to flush.");
-			return 0;
+			break;
 		}
+		if (ctx->has_stopped)
+			break;
+		WRITE_ONCE(ctx->is_flushing, true);
 		v4l2_m2m_buf_queue(ctx->m2m_ctx, &ctx->empty_flush_buf.vb);
-		v4l2_m2m_try_schedule(ctx->m2m_ctx);
+		schedule = true;
 		break;
 
 	case V4L2_DEC_CMD_START:
 		vb2_clear_last_buffer_dequeued(dst_vq);
+		if (ctx->has_stopped) {
+			WRITE_ONCE(ctx->has_stopped, false);
+			schedule = true;
+		}
 		break;
 
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
 
-	return 0;
+out_unlock:
+	mutex_unlock(&ctx->lock);
+
+	if (schedule) {
+		/* OUTPUT buffers queued while stopped, before the stream header */
+		if (cmd->cmd == V4L2_DEC_CMD_START)
+			mtk_vdec_stateful_find_header(ctx);
+		v4l2_m2m_try_schedule(ctx->m2m_ctx);
+	}
+
+	return ret;
 }
 
 static int stateless_try_decoder_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd *cmd)
@@ -190,6 +217,8 @@ void mtk_vdec_lock(struct mtk_vcodec_dec_ctx *ctx)
 void mtk_vcodec_dec_release(struct mtk_vcodec_dec_ctx *ctx)
 {
 	vdec_if_deinit(ctx);
+	if (ctx->bs_copy.va)
+		mtk_vcodec_mem_free(ctx, &ctx->bs_copy);
 	ctx->state = MTK_STATE_FREE;
 }
 
@@ -383,11 +412,10 @@ static int vidioc_try_fmt_vid_out_mplane(struct file *file, void *priv,
 		fmt = mtk_vdec_find_format(f, dec_pdata);
 	}
 
-	/* The client may leave the size of the bitstream buffers to us */
-	if (pix_fmt_mp->plane_fmt[0].sizeimage == 0)
-		pix_fmt_mp->plane_fmt[0].sizeimage =
-			max_t(u32, SZ_1M,
-			      pix_fmt_mp->width * pix_fmt_mp->height * 3 / 4);
+	if (pix_fmt_mp->plane_fmt[0].sizeimage == 0) {
+		mtk_v4l2_vdec_err(ctx, "sizeimage of output format must be given");
+		return -EINVAL;
+	}
 
 	return vidioc_try_fmt(ctx, f, fmt);
 }
@@ -405,13 +433,6 @@ static int vidioc_vdec_g_selection(struct file *file, void *priv,
 
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
-		/*
-		 * The visible rectangle (dev-decoder.rst), which for H.264 is
-		 * the stream's cropping rectangle and not the picture size the
-		 * firmware reports, which is a whole number of macroblocks.
-		 */
-		if (!vdec_if_get_param(ctx, GET_PARAM_CROP_INFO, &s->r))
-			break;
 		s->r.left = 0;
 		s->r.top = 0;
 		s->r.width = ctx->picinfo.pic_w;
@@ -759,6 +780,61 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 	return 0;
 }
 
+/**
+ * mtk_vdec_fb_begin_cpu_access - prepare a CAPTURE frame buffer for CPU access
+ * @fb: the frame buffer of a CAPTURE buffer
+ * @dir: DMA_FROM_DEVICE to read it, DMA_TO_DEVICE to write it
+ *
+ * Makes what the hardware wrote to the buffer visible through the kernel
+ * mappings in @fb, for a buffer that is not coherent (V4L2_MEMORY_FLAG_NON_COHERENT
+ * or a cached DMABUF). Must be followed by mtk_vdec_fb_end_cpu_access().
+ *
+ * Return: 0 on success, else the error of the first plane that failed.
+ */
+int mtk_vdec_fb_begin_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir)
+{
+	struct mtk_video_dec_buf *buf =
+		container_of(fb, struct mtk_video_dec_buf, frame_buffer);
+	struct vb2_buffer *vb = &buf->m2m_buf.vb.vb2_buf;
+	unsigned int i;
+	int ret = 0, err;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		err = vb2_dma_contig_plane_begin_cpu_access(vb, i, dir);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+}
+
+/**
+ * mtk_vdec_fb_end_cpu_access - end CPU access to a CAPTURE frame buffer
+ * @fb: the frame buffer of a CAPTURE buffer
+ * @dir: the direction given to mtk_vdec_fb_begin_cpu_access()
+ *
+ * Makes what the CPU wrote through the kernel mappings in @fb visible to the
+ * hardware and to userspace.
+ *
+ * Return: 0 on success, else the error of the first plane that failed.
+ */
+int mtk_vdec_fb_end_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir)
+{
+	struct mtk_video_dec_buf *buf =
+		container_of(fb, struct mtk_video_dec_buf, frame_buffer);
+	struct vb2_buffer *vb = &buf->m2m_buf.vb.vb2_buf;
+	unsigned int i;
+	int ret = 0, err;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		err = vb2_dma_contig_plane_end_cpu_access(vb, i, dir);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+}
+
 int vb2ops_vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 			    unsigned int *nplanes, unsigned int sizes[],
 			    struct device *alloc_devs[])
@@ -869,6 +945,10 @@ int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct mtk_vcodec_dec_ctx *ctx = vb2_get_drv_priv(q);
 
+	/* CAPTURE is set up for the current format */
+	if (!V4L2_TYPE_IS_OUTPUT(q->type))
+		ctx->res_chg_pending = false;
+
 	if (ctx->state == MTK_STATE_FLUSH)
 		ctx->state = MTK_STATE_HEADER;
 
@@ -883,6 +963,38 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 
 	mtk_v4l2_vdec_dbg(3, ctx, "[%d] (%d) state=(%x) ctx->decoded_frame_cnt=%d",
 			  ctx->id, q->type, ctx->state, ctx->decoded_frame_cnt);
+
+	/*
+	 * STREAMOFF restarts a decoder stopped by a drain. It also ends a drain
+	 * in progress, except for a STREAMOFF of CAPTURE that acknowledges a
+	 * resolution change: the drain then goes on once CAPTURE streams
+	 * again, as the drain sequence of the stateful decoder interface asks.
+	 * For OUTPUT, the flush buffer goes with the other OUTPUT buffers below.
+	 */
+	if (!ctx->dev->vdec_pdata->uses_stateless_api) {
+		if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+			if (ctx->has_stopped)
+				vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->m2m_ctx));
+			WRITE_ONCE(ctx->is_flushing, false);
+			ctx->out_sequence = 0;
+		} else {
+			if (ctx->is_flushing && !ctx->res_chg_pending) {
+				struct v4l2_m2m_buffer *b, *n;
+
+				v4l2_m2m_for_each_src_buf_safe(ctx->m2m_ctx, b, n) {
+					if (b == &ctx->empty_flush_buf) {
+						v4l2_m2m_src_buf_remove_by_buf(ctx->m2m_ctx,
+									       &b->vb);
+						break;
+					}
+				}
+				WRITE_ONCE(ctx->is_flushing, false);
+			}
+			ctx->res_chg_pending = false;
+			ctx->cap_sequence = 0;
+		}
+		WRITE_ONCE(ctx->has_stopped, false);
+	}
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		while ((src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx))) {
@@ -899,8 +1011,6 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 		}
 		return;
 	}
-
-	ctx->last_buf_pending = false;
 
 	if (ctx->state >= MTK_STATE_HEADER) {
 
@@ -950,6 +1060,22 @@ static int m2mops_vdec_job_ready(void *m2m_priv)
 	mtk_v4l2_vdec_dbg(3, ctx, "[%d]", ctx->id);
 
 	if (ctx->state == MTK_STATE_ABORT)
+		return 0;
+
+	/* stopped after a drain, until restarted */
+	if (READ_ONCE(ctx->has_stopped))
+		return 0;
+
+	/* a drain before the stream header was found: there is nothing to decode */
+	if (ctx->state == MTK_STATE_INIT &&
+	    v4l2_m2m_next_src_buf(ctx->m2m_ctx) == &ctx->empty_flush_buf.vb)
+		return 1;
+
+	/*
+	 * Not before the client has set up CAPTURE for a new format: the
+	 * buffers queued until then can be too small for it.
+	 */
+	if (ctx->res_chg_pending)
 		return 0;
 
 	if ((ctx->last_decoded_picinfo.pic_w != ctx->picinfo.pic_w) ||
@@ -1043,6 +1169,11 @@ int mtk_vcodec_dec_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->lock		= &ctx->dev->dev_mutex;
 	dst_vq->dev             = &ctx->dev->plat_dev->dev;
 	dst_vq->allow_cache_hints = 1;
+	/*
+	 * The hardware reads reference frames from CAPTURE buffers, and the
+	 * MT8173 VP9 decoder copies frames between them with the CPU.
+	 */
+	dst_vq->bidirectional = !ctx->dev->vdec_pdata->uses_stateless_api;
 
 	ret = vb2_queue_init(dst_vq);
 	if (ret)

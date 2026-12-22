@@ -10,6 +10,14 @@
 
 #include "mtk_vcodec_dec.h"
 
+/*
+ * Room the decoders' bitstream reader (VLD) needs after the end of a bitstream: it
+ * reads ahead past the data it is given and faults on an IOVA page that is not
+ * mapped. Reserved after every bitstream copied into a buffer of the driver's, and
+ * the reason a bitstream that ends closer than this to the end of its own buffer is
+ * copied.
+ */
+#define MTK_VDEC_BS_TAIL	SZ_4K
 
 /**
  * enum vdec_fb_status  - decoder frame buffer status

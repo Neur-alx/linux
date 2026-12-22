@@ -102,10 +102,14 @@ int vpu_ipi_register(struct platform_device *pdev, enum ipi_id id,
  * @buf:	the data buffer
  * @len:	the data buffer length
  *
- * This function is thread-safe. When this function returns,
- * VPU has received the data and starts the processing.
- * When the processing completes, IPI handler registered
- * by vpu_ipi_register will be called in interrupt context.
+ * This function is thread-safe. It waits for the reply of the VPU, which
+ * the IPI handler registered by vpu_ipi_register is called with, in
+ * interrupt context, before this function returns.
+ *
+ * A reply that does not come in time fails the message. The function then
+ * still waits for the firmware to finish with the message, so that the
+ * caller can release what the message described: it drops the late reply,
+ * or resets the VPU if none comes.
  *
  * Return: Return 0 if sending data successfully, otherwise it is failed.
  **/
@@ -132,7 +136,8 @@ struct platform_device *vpu_get_plat_device(struct platform_device *pdev);
  * @priv:		the private data for reset function
  * @id:			reset id
  *
- * Register a handler performing own tasks when vpu reset by watchdog
+ * Register a handler performing own tasks when vpu reset by watchdog.
+ * Several clients may register for the same reset id.
  *
  * Return: Return 0 if the handler is added successfully,
  * otherwise it is failed.
@@ -140,6 +145,16 @@ struct platform_device *vpu_get_plat_device(struct platform_device *pdev);
 int vpu_wdt_reg_handler(struct platform_device *pdev,
 			void vpu_wdt_reset_func(void *priv),
 			void *priv, enum rst_id id);
+
+/**
+ * vpu_wdt_unreg_handler - unregister the VPU watchdog handlers of a client
+ *
+ * @pdev:	VPU platform device
+ * @priv:	the private data the handlers were registered with
+ *
+ * After this returns, none of those handlers runs or will run.
+ **/
+void vpu_wdt_unreg_handler(struct platform_device *pdev, void *priv);
 
 /**
  * vpu_get_vdec_hw_capa - get video decoder hardware capability

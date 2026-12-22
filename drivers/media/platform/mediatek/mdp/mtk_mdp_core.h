@@ -133,7 +133,6 @@ struct mtk_mdp_variant {
  * struct mtk_mdp_dev - abstraction for image processor entity
  * @lock:	the mutex protecting this data structure
  * @vpulock:	the mutex protecting the communication with VPU
- * @use_components: use sibling component PM supplier links
  * @pdev:	pointer to the image processor platform device
  * @variant:	the IP variant information
  * @id:		image processor device index (0..MTK_MDP_MAX_DEVS)
@@ -148,12 +147,15 @@ struct mtk_mdp_variant {
  * @id_counter:	An integer id given to the next opened context
  * @wdt_wq:	work queue for VPU watchdog
  * @wdt_work:	worker for VPU watchdog
+ * @ipi_vpu:	instance of the message in flight to the VPU, under vpulock
+ * @ipi_ack:	the reply that message expects
+ * @ipi_bad_reply: the VPU answered that message with a reply for another
+ *		message, under vpulock
  */
 struct mtk_mdp_dev {
 	struct mutex			lock;
 	struct mutex			vpulock;
 	struct platform_device		*pdev;
-	bool				use_components;
 	struct mtk_mdp_variant		*variant;
 	u16				id;
 	struct list_head		comp_list;
@@ -167,6 +169,9 @@ struct mtk_mdp_dev {
 	unsigned long			id_counter;
 	struct workqueue_struct		*wdt_wq;
 	struct work_struct		wdt_work;
+	struct mtk_mdp_vpu		*ipi_vpu;
+	u32				ipi_ack;
+	bool				ipi_bad_reply;
 };
 
 /**

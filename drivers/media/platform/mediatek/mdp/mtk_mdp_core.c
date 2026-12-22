@@ -6,7 +6,6 @@
  */
 
 #include <linux/clk.h>
-#include <linux/component.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
@@ -52,13 +51,25 @@ static const struct of_device_id mtk_mdp_of_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, mtk_mdp_of_ids);
 
-static void mtk_mdp_clock_on(struct mtk_mdp_dev *mdp)
+static int mtk_mdp_clock_on(struct mtk_mdp_dev *mdp)
 {
 	struct device *dev = &mdp->pdev->dev;
 	struct mtk_mdp_comp *comp_node;
+	int ret;
 
-	list_for_each_entry(comp_node, &mdp->comp_list, node)
-		mtk_mdp_comp_clock_on(dev, comp_node);
+	list_for_each_entry(comp_node, &mdp->comp_list, node) {
+		ret = mtk_mdp_comp_clock_on(dev, comp_node);
+		if (ret)
+			goto err_off;
+	}
+
+	return 0;
+
+err_off:
+	list_for_each_entry_continue_reverse(comp_node, &mdp->comp_list, node)
+		mtk_mdp_comp_clock_off(dev, comp_node);
+
+	return ret;
 }
 
 static void mtk_mdp_clock_off(struct mtk_mdp_dev *mdp)
@@ -78,10 +89,19 @@ static void mtk_mdp_wdt_worker(struct work_struct *work)
 
 	mtk_mdp_err("Watchdog timeout");
 
+	/*
+	 * The reset stopped the firmware and its instances with it: no more
+	 * jobs for these contexts, and no DEINIT for an instance that is gone.
+	 */
+	mutex_lock(&mdp->lock);
 	list_for_each_entry(ctx, &mdp->ctx_list, list) {
 		mtk_mdp_dbg(0, "[%d] Change as state error", ctx->id);
-		mtk_mdp_ctx_state_lock_set(ctx, MTK_MDP_CTX_ERROR);
+		mutex_lock(&ctx->slock);
+		ctx->state |= MTK_MDP_CTX_ERROR;
+		ctx->state &= ~MTK_MDP_VPU_INIT;
+		mutex_unlock(&ctx->slock);
 	}
+	mutex_unlock(&mdp->lock);
 }
 
 static void mtk_mdp_reset_handler(void *priv)
@@ -103,50 +123,12 @@ void mtk_mdp_unregister_component(struct mtk_mdp_dev *mdp,
 	list_del(&comp->node);
 }
 
-static int mtk_mdp_compare_component(struct device *dev, void *data)
-{
-	return dev->of_node == data;
-}
-
-static void mtk_mdp_release_component(struct device *dev, void *data)
-{
-	of_node_put(data);
-}
-
-static int mtk_mdp_master_bind(struct device *dev)
-{
-	struct mtk_mdp_dev *mdp = dev_get_drvdata(dev);
-	int ret;
-
-	ret = component_bind_all(dev, mdp);
-	if (ret)
-		return ret;
-	ret = mtk_mdp_register_m2m_device(mdp);
-	if (ret)
-		component_unbind_all(dev, mdp);
-	return ret;
-}
-
-static void mtk_mdp_master_unbind(struct device *dev)
-{
-	struct mtk_mdp_dev *mdp = dev_get_drvdata(dev);
-
-	mtk_mdp_unregister_m2m_device(mdp);
-	component_unbind_all(dev, mdp);
-}
-
-static const struct component_master_ops mtk_mdp_master_ops = {
-	.bind = mtk_mdp_master_bind,
-	.unbind = mtk_mdp_master_unbind,
-};
-
 static int mtk_mdp_probe(struct platform_device *pdev)
 {
 	struct mtk_mdp_dev *mdp;
 	struct device *dev = &pdev->dev;
 	struct device_node *node, *parent;
 	struct mtk_mdp_comp *comp, *comp_temp;
-	struct component_match *match = NULL;
 	int ret = 0;
 
 	mdp = devm_kzalloc_obj(dev, *mdp);
@@ -170,8 +152,6 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 	} else {
 		parent = dev->of_node->parent;
 	}
-
-	mdp->use_components = parent != dev->of_node;
 
 	/* Iterate over sibling MDP function blocks */
 	for_each_child_of_node(parent, node) {
@@ -204,26 +184,6 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 		}
 
 		mtk_mdp_register_component(mdp, comp);
-		if (mdp->use_components && node != dev->of_node) {
-			struct device_node *match_node = of_node_get(node);
-
-			component_match_add_release(dev, &match,
-						    mtk_mdp_release_component,
-						    mtk_mdp_compare_component,
-						    match_node);
-			if (IS_ERR(match)) {
-				ret = PTR_ERR(match);
-				/* The failed entry did not consume this reference. */
-				of_node_put(match_node);
-				of_node_put(node);
-				goto err_comp;
-			}
-		}
-	}
-
-	if (mdp->use_components && !match) {
-		ret = -ENODEV;
-		goto err_comp;
 	}
 
 	mdp->job_wq = create_singlethread_workqueue(MTK_MDP_MODULE_NAME);
@@ -246,6 +206,12 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Failed to register v4l2 device\n");
 		ret = -EINVAL;
 		goto err_dev_register;
+	}
+
+	ret = mtk_mdp_register_m2m_device(mdp);
+	if (ret) {
+		v4l2_err(&mdp->v4l2_dev, "Failed to init mem2mem device\n");
+		goto err_m2m_register;
 	}
 
 	mdp->vpu_dev = vpu_get_plat_device(pdev);
@@ -271,25 +237,18 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 	}
 
 	pm_runtime_enable(dev);
-	if (mdp->use_components)
-		ret = component_master_add_with_match(dev, &mtk_mdp_master_ops,
-						      match);
-	else
-		ret = mtk_mdp_register_m2m_device(mdp);
-	if (ret)
-		goto err_register_components;
 	dev_dbg(dev, "mdp-%d registered successfully\n", mdp->id);
 
 	return 0;
 
-err_register_components:
-	pm_runtime_disable(dev);
-	vb2_dma_contig_clear_max_seg_size(dev);
-
 err_reg_handler:
+	vpu_wdt_unreg_handler(mdp->vpu_dev, mdp);
 	platform_device_put(mdp->vpu_dev);
 
 err_vpu_get_dev:
+	mtk_mdp_unregister_m2m_device(mdp);
+
+err_m2m_register:
 	v4l2_device_unregister(&mdp->v4l2_dev);
 
 err_dev_register:
@@ -315,13 +274,11 @@ static void mtk_mdp_remove(struct platform_device *pdev)
 	struct mtk_mdp_dev *mdp = platform_get_drvdata(pdev);
 	struct mtk_mdp_comp *comp, *comp_temp;
 
-	if (mdp->use_components)
-		component_master_del(&pdev->dev, &mtk_mdp_master_ops);
-	else
-		mtk_mdp_unregister_m2m_device(mdp);
 	pm_runtime_disable(&pdev->dev);
 	vb2_dma_contig_clear_max_seg_size(&pdev->dev);
+	vpu_wdt_unreg_handler(mdp->vpu_dev, mdp);
 	platform_device_put(mdp->vpu_dev);
+	mtk_mdp_unregister_m2m_device(mdp);
 	v4l2_device_unregister(&mdp->v4l2_dev);
 
 	destroy_workqueue(mdp->wdt_wq);
@@ -349,9 +306,7 @@ static int __maybe_unused mtk_mdp_pm_resume(struct device *dev)
 {
 	struct mtk_mdp_dev *mdp = dev_get_drvdata(dev);
 
-	mtk_mdp_clock_on(mdp);
-
-	return 0;
+	return mtk_mdp_clock_on(mdp);
 }
 
 static int __maybe_unused mtk_mdp_suspend(struct device *dev)
@@ -385,25 +340,7 @@ static struct platform_driver mtk_mdp_driver = {
 	}
 };
 
-static struct platform_driver * const mtk_mdp_drivers[] = {
-	&mtk_mdp_pm_component_driver,
-	&mtk_mdp_driver,
-};
-
-static int __init mtk_mdp_init(void)
-{
-	return platform_register_drivers(mtk_mdp_drivers,
-					 ARRAY_SIZE(mtk_mdp_drivers));
-}
-
-static void __exit mtk_mdp_exit(void)
-{
-	platform_unregister_drivers(mtk_mdp_drivers,
-				    ARRAY_SIZE(mtk_mdp_drivers));
-}
-
-module_init(mtk_mdp_init);
-module_exit(mtk_mdp_exit);
+module_platform_driver(mtk_mdp_driver);
 
 MODULE_AUTHOR("Houlong Wei <houlong.wei@mediatek.com>");
 MODULE_DESCRIPTION("Mediatek image processor driver");

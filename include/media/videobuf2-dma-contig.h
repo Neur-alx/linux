@@ -24,6 +24,12 @@ vb2_dma_contig_plane_dma_addr(struct vb2_buffer *vb, unsigned int plane_no)
 	return *addr;
 }
 
+int vb2_dma_contig_plane_begin_cpu_access(struct vb2_buffer *vb,
+					  unsigned int plane_no,
+					  enum dma_data_direction dir);
+int vb2_dma_contig_plane_end_cpu_access(struct vb2_buffer *vb,
+					unsigned int plane_no,
+					enum dma_data_direction dir);
 int vb2_dma_contig_set_max_seg_size(struct device *dev, unsigned int size);
 static inline void vb2_dma_contig_clear_max_seg_size(struct device *dev) { }
 

@@ -431,9 +431,6 @@ static void init_buffer_cache_hints(struct vb2_queue *q, struct vb2_buffer *vb)
  * @q:	pointer to &struct vb2_queue with videobuf2 queue.
  * @vb:	pointer to &struct vb2_buffer to be added to the queue.
  * @index: index where add vb2_buffer in the queue
- *
- * The buffer is stored in @q->bufs[] but remains invisible to vb2_get_buffer()
- * until published with vb2_queue_publish_buffers().
  */
 static void vb2_queue_add_buffer(struct vb2_queue *q, struct vb2_buffer *vb, unsigned int index)
 {
@@ -442,31 +439,7 @@ static void vb2_queue_add_buffer(struct vb2_queue *q, struct vb2_buffer *vb, uns
 	q->bufs[index] = vb;
 	vb->index = index;
 	vb->vb2_queue = q;
-}
-
-/**
- * vb2_queue_publish_buffers() - publish buffers staged by __vb2_queue_alloc()
- * @q:		pointer to &struct vb2_queue with videobuf2 queue.
- * @start:	index of the first buffer to publish.
- * @count:	number of buffers to publish.
- *
- * Set the @q->bufs_bitmap bits of the @count fully initialized buffers that
- * __vb2_queue_alloc() stored in @q->bufs[] starting at @start, which makes
- * them visible to vb2_get_buffer().
- */
-static void vb2_queue_publish_buffers(struct vb2_queue *q, unsigned int start,
-				      unsigned int count)
-{
-	unsigned int i;
-
-	lockdep_assert_held(&q->mmap_lock);
-
-	for (i = start; i < start + count; i++) {
-		if (WARN_ON(i >= q->max_num_buffers || !q->bufs[i] ||
-			    test_bit(i, q->bufs_bitmap)))
-			continue;
-		set_bit(i, q->bufs_bitmap);
-	}
+	set_bit(index, q->bufs_bitmap);
 }
 
 /**
@@ -486,11 +459,6 @@ static void vb2_queue_remove_buffer(struct vb2_buffer *vb)
  * queue
  * @first_index: index of the first created buffer, all newly allocated buffers
  *		 have indices in the range [first_index..first_index+count-1]
- *
- * The allocated buffers are stored in q->bufs[] but not published in
- * q->bufs_bitmap: the caller must either publish them with
- * vb2_queue_publish_buffers() or free them with __vb2_queue_free(), both under
- * q->mmap_lock.
  *
  * Returns the number of buffers successfully allocated.
  */
@@ -594,8 +562,7 @@ static void __vb2_free_mem(struct vb2_queue *q, unsigned int start, unsigned int
 	struct vb2_buffer *vb;
 
 	for (i = start; i < start + count; i++) {
-		/* See __vb2_queue_free() for why vb2_get_buffer() isn't used */
-		vb = q->bufs[i];
+		vb = vb2_get_buffer(q, i);
 		if (!vb)
 			continue;
 
@@ -613,11 +580,6 @@ static void __vb2_free_mem(struct vb2_queue *q, unsigned int start, unsigned int
  * __vb2_queue_free() - free @count buffers from @start index of the queue - video memory and
  * related information, if no buffers are left return the queue to an
  * uninitialized state. Might be called even if the queue has already been freed.
- *
- * Buffers are looked up directly in q->bufs[] instead of through
- * vb2_get_buffer() so that buffers staged by __vb2_queue_alloc() that were
- * never published in q->bufs_bitmap (because a later .queue_setup() call
- * rejected the allocated number of buffers) are freed as well.
  */
 static void __vb2_queue_free(struct vb2_queue *q, unsigned int start, unsigned int count)
 {
@@ -625,13 +587,9 @@ static void __vb2_queue_free(struct vb2_queue *q, unsigned int start, unsigned i
 
 	lockdep_assert_held(&q->mmap_lock);
 
-	/* q->bufs is NULL until vb2_core_allocated_buffers_storage() runs */
-	if (!q->bufs)
-		return;
-
 	/* Call driver-provided cleanup function for each buffer, if provided */
 	for (i = start; i < start + count; i++) {
-		struct vb2_buffer *vb = q->bufs[i];
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
 
 		if (vb && vb->planes[0].mem_priv)
 			call_void_vb_qop(vb, buf_cleanup, vb);
@@ -666,7 +624,7 @@ static void __vb2_queue_free(struct vb2_queue *q, unsigned int start, unsigned i
 		q->cnt_unprepare_streaming = 0;
 	}
 	for (i = start; i < start + count; i++) {
-		struct vb2_buffer *vb = q->bufs[i];
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
 		bool unbalanced;
 
 		if (!vb)
@@ -718,7 +676,7 @@ static void __vb2_queue_free(struct vb2_queue *q, unsigned int start, unsigned i
 
 	/* Free vb2 buffers */
 	for (i = start; i < start + count; i++) {
-		struct vb2_buffer *vb = q->bufs[i];
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
 
 		if (!vb)
 			continue;
@@ -1042,16 +1000,14 @@ int vb2_core_reqbufs(struct vb2_queue *q, enum vb2_memory memory,
 
 	if (ret < 0) {
 		/*
-		 * Note: the buffers allocated by __vb2_queue_alloc() were never
-		 * published in q->bufs_bitmap, __vb2_queue_free() frees them
-		 * straight from q->bufs[] and resets q->memory to
+		 * Note: __vb2_queue_free() will subtract 'allocated_buffers'
+		 * from already queued buffers and it will reset q->memory to
 		 * VB2_MEMORY_UNKNOWN.
 		 */
 		__vb2_queue_free(q, first_index, allocated_buffers);
 		mutex_unlock(&q->mmap_lock);
 		return ret;
 	}
-	vb2_queue_publish_buffers(q, first_index, allocated_buffers);
 	mutex_unlock(&q->mmap_lock);
 
 	/*
@@ -1169,16 +1125,14 @@ int vb2_core_create_bufs(struct vb2_queue *q, enum vb2_memory memory,
 
 	if (ret < 0) {
 		/*
-		 * Note: the buffers allocated by __vb2_queue_alloc() were never
-		 * published in q->bufs_bitmap, __vb2_queue_free() frees them
-		 * straight from q->bufs[] and resets q->memory to
-		 * VB2_MEMORY_UNKNOWN if no buffers are left.
+		 * Note: __vb2_queue_free() will subtract 'allocated_buffers'
+		 * from already queued buffers and it will reset q->memory to
+		 * VB2_MEMORY_UNKNOWN.
 		 */
 		__vb2_queue_free(q, *first_index, allocated_buffers);
 		mutex_unlock(&q->mmap_lock);
 		return -ENOMEM;
 	}
-	vb2_queue_publish_buffers(q, *first_index, allocated_buffers);
 	mutex_unlock(&q->mmap_lock);
 
 	/*
@@ -1458,6 +1412,19 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			goto err_put_planes;
 		}
 
+		/*
+		 * The allocators check this when they attach the dma_buf, but
+		 * a plane that shares the dma_buf of an earlier plane uses its
+		 * attachment and is not attached again. -EFAULT, as from the
+		 * allocators.
+		 */
+		if (planes[plane].length > dbuf->size) {
+			dprintk(q, 1, "invalid dmabuf length %u for plane %d, dmabuf size %zu\n",
+				planes[plane].length, plane, dbuf->size);
+			ret = -EFAULT;
+			goto err_put_planes;
+		}
+
 		/* Skip the plane if already verified */
 		if (dbuf == vb->planes[plane].dbuf &&
 		    vb->planes[plane].length == planes[plane].length)
@@ -1476,8 +1443,6 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 		}
 
 		for (plane = 0; plane < vb->num_planes; ++plane) {
-			unsigned int max_length = planes[plane].length;
-
 			/*
 			 * This is an optimization to reduce dma_buf attachment/mapping.
 			 * When the same dma_buf is used for multiple planes, there is no need
@@ -1489,8 +1454,6 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 					vb->planes[plane].dbuf_duplicated = true;
 					vb->planes[plane].dbuf = vb->planes[i].dbuf;
 					vb->planes[plane].mem_priv = vb->planes[i].mem_priv;
-					/* Reference transferred to vb->planes[plane] */
-					planes[plane].dbuf = NULL;
 					break;
 				}
 			}
@@ -1498,33 +1461,20 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			if (vb->planes[plane].dbuf_duplicated)
 				continue;
 
-			/*
-			 * Find the maximum length among all planes sharing
-			 * this dma_buf and alloc_dev so that attach_dmabuf()
-			 * and map_dmabuf() validate the full required size.
-			 */
-			for (i = plane + 1; i < vb->num_planes; ++i) {
-				if (planes[i].dbuf == planes[plane].dbuf &&
-				    q->alloc_devs[i] == q->alloc_devs[plane])
-					max_length = max(max_length, planes[i].length);
-			}
-
 			/* Acquire each plane's memory */
 			mem_priv = call_ptr_memop(attach_dmabuf,
 						  vb,
 						  q->alloc_devs[plane] ? : q->dev,
 						  planes[plane].dbuf,
-						  max_length);
+						  planes[plane].length);
 			if (IS_ERR(mem_priv)) {
 				dprintk(q, 1, "failed to attach dmabuf\n");
 				ret = PTR_ERR(mem_priv);
-				goto err_put_planes;
+				goto err_put_vb2_buf;
 			}
 
 			vb->planes[plane].dbuf = planes[plane].dbuf;
 			vb->planes[plane].mem_priv = mem_priv;
-			/* Reference transferred to vb->planes[plane] */
-			planes[plane].dbuf = NULL;
 
 			/*
 			 * This pins the buffer(s) with dma_buf_map_attachment()). It's done
@@ -1535,7 +1485,7 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			if (ret) {
 				dprintk(q, 1, "failed to map dmabuf for plane %d\n",
 					plane);
-				goto err_put_planes;
+				goto err_put_vb2_buf;
 			}
 			vb->planes[plane].dbuf_mapped = 1;
 		}
@@ -1780,46 +1730,6 @@ int vb2_core_prepare_buf(struct vb2_queue *q, struct vb2_buffer *vb, void *pb)
 }
 EXPORT_SYMBOL_GPL(vb2_core_prepare_buf);
 
-static void __vb2_buf_cancel(struct vb2_buffer *vb)
-{
-	struct media_request *req = vb->req_obj.req;
-
-	/*
-	 * If a request is associated with this buffer, then
-	 * call buf_request_cancel() to give the driver to complete()
-	 * related request objects. Otherwise those objects would
-	 * never complete.
-	 */
-	if (req) {
-		enum media_request_state state;
-		unsigned long flags;
-
-		spin_lock_irqsave(&req->lock, flags);
-		state = req->state;
-		spin_unlock_irqrestore(&req->lock, flags);
-
-		if (state == MEDIA_REQUEST_STATE_QUEUED)
-			call_void_vb_qop(vb, buf_request_complete, vb);
-	}
-
-	__vb2_buf_mem_finish(vb);
-
-	if (vb->prepared) {
-		call_void_vb_qop(vb, buf_finish, vb);
-		vb->prepared = 0;
-	}
-	__vb2_dqbuf(vb);
-
-	if (vb->req_obj.req) {
-		media_request_object_unbind(&vb->req_obj);
-		media_request_object_put(&vb->req_obj);
-	}
-	if (vb->request)
-		media_request_put(vb->request);
-	vb->request = NULL;
-	vb->copied_timestamp = 0;
-}
-
 int vb2_core_remove_bufs(struct vb2_queue *q, unsigned int start, unsigned int count)
 {
 	unsigned int i, ret = 0;
@@ -1849,10 +1759,6 @@ int vb2_core_remove_bufs(struct vb2_queue *q, unsigned int start, unsigned int c
 			goto unlock;
 		}
 	}
-
-	for (i = start; i < start + count; i++)
-		__vb2_buf_cancel(vb2_get_buffer(q, i));
-
 	__vb2_queue_free(q, start, count);
 	dprintk(q, 2, "%u buffers removed\n", count);
 
@@ -2360,10 +2266,48 @@ static void __vb2_queue_cancel(struct vb2_queue *q)
 	 * be changed, so we can't move the buf_finish() to __vb2_dqbuf().
 	 */
 	for (i = 0; i < q->max_num_buffers; i++) {
-		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+		struct vb2_buffer *vb;
+		struct media_request *req;
 
-		if (vb)
-			__vb2_buf_cancel(vb);
+		vb = vb2_get_buffer(q, i);
+		if (!vb)
+			continue;
+
+		req = vb->req_obj.req;
+		/*
+		 * If a request is associated with this buffer, then
+		 * call buf_request_cancel() to give the driver to complete()
+		 * related request objects. Otherwise those objects would
+		 * never complete.
+		 */
+		if (req) {
+			enum media_request_state state;
+			unsigned long flags;
+
+			spin_lock_irqsave(&req->lock, flags);
+			state = req->state;
+			spin_unlock_irqrestore(&req->lock, flags);
+
+			if (state == MEDIA_REQUEST_STATE_QUEUED)
+				call_void_vb_qop(vb, buf_request_complete, vb);
+		}
+
+		__vb2_buf_mem_finish(vb);
+
+		if (vb->prepared) {
+			call_void_vb_qop(vb, buf_finish, vb);
+			vb->prepared = 0;
+		}
+		__vb2_dqbuf(vb);
+
+		if (vb->req_obj.req) {
+			media_request_object_unbind(&vb->req_obj);
+			media_request_object_put(&vb->req_obj);
+		}
+		if (vb->request)
+			media_request_put(vb->request);
+		vb->request = NULL;
+		vb->copied_timestamp = 0;
 	}
 }
 

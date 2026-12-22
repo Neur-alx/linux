@@ -497,7 +497,14 @@ static int h264_encode_header(struct venc_h264_inst *inst,
 	if (ret)
 		return ret;
 
+	/* the hardware wrote the SPS into bs_buf, the CPU appends the PPS */
+	ret = mtk_venc_bs_begin_cpu_access(inst->ctx);
+	if (ret)
+		return ret;
 	memcpy(bs_buf->va + bs_size_sps, inst->pps_buf.va, bs_size_pps);
+	ret = mtk_venc_bs_end_cpu_access(inst->ctx);
+	if (ret)
+		return ret;
 	*bs_size = bs_size_sps + bs_size_pps;
 
 	return ret;
@@ -543,9 +550,15 @@ static int h264_encode_frame(struct venc_h264_inst *inst,
 	 */
 	if (inst->vpu_inst.state == VEN_IPI_MSG_ENC_STATE_SKIP) {
 		*bs_size = inst->vpu_inst.bs_size;
+		ret = mtk_venc_bs_begin_cpu_access(ctx);
+		if (ret)
+			return ret;
 		memcpy(bs_buf->va,
 		       inst->work_bufs[VENC_H264_VPU_WORK_BUF_SKIP_FRAME].va,
 		       *bs_size);
+		ret = mtk_venc_bs_end_cpu_access(ctx);
+		if (ret)
+			return ret;
 		++inst->frm_cnt;
 		++inst->skip_frm_cnt;
 		return 0;
@@ -673,8 +686,14 @@ static int h264_enc_encode(void *handle,
 			filler_sz = bs_alignment - hdr_sz_ext;
 			if (hdr_sz_ext + H264_FILLER_MARKER_SIZE > bs_alignment)
 				filler_sz += bs_alignment;
+			ret = mtk_venc_bs_begin_cpu_access(ctx);
+			if (ret)
+				goto encode_err;
 			h264_encode_filler(inst, bs_buf->va + hdr_sz,
 					   filler_sz);
+			ret = mtk_venc_bs_end_cpu_access(ctx);
+			if (ret)
+				goto encode_err;
 		}
 
 		tmp_bs_buf.va = bs_buf->va + hdr_sz + filler_sz;

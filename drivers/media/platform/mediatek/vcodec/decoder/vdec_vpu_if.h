@@ -21,6 +21,9 @@ struct mtk_vcodec_dec_ctx;
  * @inst_id	: if fw_abi_version >= 2, contains the instance ID to be given
  *                in place of inst_addr in messages.
  * @signaled    : 1 - Host has received ack message from VPU, 0 - not received
+ * @fw_refused  : the firmware answered the last message, with an error status
+ *                (not an IPI failure or timeout: set by the sender, so an ack
+ *                that comes after a timeout does not change it)
  * @ctx         : context for v4l2 layer integration
  * @wq          : wait queue to wait VPU message ack
  * @handler     : ipi handler for each decoder
@@ -37,6 +40,7 @@ struct vdec_vpu_inst {
 	uint32_t fw_abi_version;
 	uint32_t inst_id;
 	unsigned int signaled;
+	bool fw_refused;
 	struct mtk_vcodec_dec_ctx *ctx;
 	wait_queue_head_t wq;
 	mtk_vcodec_ipi_handler handler;

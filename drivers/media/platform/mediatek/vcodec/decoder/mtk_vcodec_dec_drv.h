@@ -170,8 +170,13 @@ struct mtk_vcodec_dec_request {
  * @empty_flush_buf: a fake size-0 capture buffer that indicates flush. Used
  *		     for stateful decoder.
  * @is_flushing: set to true if flushing is in progress.
- * @last_buf_pending: return the next CAPTURE buffer queued as the LAST one
- *                    (a resolution change found no buffer to flag).
+ * @has_stopped: set when a drain has completed: the decoder takes, but does
+ *		 not decode, new OUTPUT buffers until it is restarted. Used for
+ *		 the stateful decoder.
+ * @res_chg_pending: a resolution change has been signalled and CAPTURE not set
+ *		     up again yet. Used for the stateful decoder.
+ * @bs_copy: copy of a bitstream that data_offset moves off the alignment the
+ *	     decoders need. Used for the stateful decoder.
  *
  * @current_codec: current set input codec, in V4L2 pixel format
  * @capture_fourcc: capture queue type in V4L2 pixel format
@@ -182,6 +187,8 @@ struct mtk_vcodec_dec_request {
  * @xfer_func: enum v4l2_xfer_func, colorspace transfer function
  *
  * @decoded_frame_cnt: number of decoded frames
+ * @out_sequence: sequence number of the next OUTPUT buffer to be returned
+ * @cap_sequence: sequence number of the next CAPTURE buffer to be returned
  * @lock: protect variables accessed by V4L2 threads and worker thread such as
  *	  mtk_video_dec_buf.
  * @hw_id: hardware index used to identify different hardware.
@@ -218,7 +225,9 @@ struct mtk_vcodec_dec_ctx {
 	struct vdec_pic_info last_decoded_picinfo;
 	struct v4l2_m2m_buffer empty_flush_buf;
 	bool is_flushing;
-	bool last_buf_pending;
+	bool has_stopped;
+	bool res_chg_pending;
+	struct mtk_vcodec_mem bs_copy;
 
 	u32 current_codec;
 	u32 capture_fourcc;
@@ -229,6 +238,8 @@ struct mtk_vcodec_dec_ctx {
 	enum v4l2_xfer_func xfer_func;
 
 	int decoded_frame_cnt;
+	u32 out_sequence;
+	u32 cap_sequence;
 	struct mutex lock;
 	int hw_id;
 

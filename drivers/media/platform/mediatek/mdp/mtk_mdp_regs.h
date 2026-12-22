@@ -7,7 +7,7 @@
 #ifndef __MTK_MDP_REGS_H__
 #define __MTK_MDP_REGS_H__
 
-
+u32 mtk_mdp_frame_plane_size(const struct mtk_mdp_frame *frame, unsigned int i);
 void mtk_mdp_hw_set_input_addr(struct mtk_mdp_ctx *ctx,
 			       struct mtk_mdp_addr *addr);
 void mtk_mdp_hw_set_output_addr(struct mtk_mdp_ctx *ctx,

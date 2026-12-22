@@ -160,6 +160,7 @@ struct vdec_vp8_inst {
 	struct mtk_vcodec_dec_ctx *ctx;
 	struct vdec_vpu_inst vpu;
 	struct vdec_vp8_vsi *vsi;
+	bool need_key;
 };
 
 static void get_hw_reg_base(struct vdec_vp8_inst *inst)
@@ -407,6 +408,7 @@ static int vdec_vp8_init(struct mtk_vcodec_dec_ctx *ctx)
 
 	inst->vsi = (struct vdec_vp8_vsi *)inst->vpu.vsi;
 	init_list(inst);
+	inst->need_key = true;
 	err = alloc_working_buf(inst);
 	if (err)
 		goto error_deinit;
@@ -424,6 +426,18 @@ error_free_inst:
 	return err;
 }
 
+/*
+ * A key frame has frame type 0 in bit 0 of the frame tag and the start code
+ * 9d 01 2a after the three tag bytes, followed by width and height.
+ */
+static bool vp8_is_key_frame(const struct mtk_vcodec_mem *bs)
+{
+	const u8 *p = bs->va;
+
+	return bs->size >= 10 && !(p[0] & 1) && p[3] == 0x9d && p[4] == 0x01 &&
+	       p[5] == 0x2a;
+}
+
 static int vdec_vp8_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			   struct vdec_fb *fb, bool *res_chg)
 {
@@ -439,7 +453,26 @@ static int vdec_vp8_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* bs NULL means flush decoder */
 	if (bs == NULL) {
 		move_fb_list_use_to_free(inst);
+		inst->need_key = true;
 		return vpu_dec_reset(vpu);
+	}
+
+	/*
+	 * The firmware is given bytes 6 to 9 of the frame as its width and
+	 * height. Before the first key frame of a stream, and after a reset,
+	 * an inter frame there is taken for a stream header with a bogus size
+	 * (7168x7823 for a 1920x1080 stream), which the driver signals as a
+	 * resolution change. Skip frames up to a key frame, as for VP9.
+	 */
+	if (inst->need_key) {
+		if (!vp8_is_key_frame(bs)) {
+			mtk_vdec_debug(inst->ctx, "frame skipped, waiting for a key frame");
+			if (fb)
+				add_fb_to_free_list(inst, fb);
+			*res_chg = false;
+			return 0;
+		}
+		inst->need_key = false;
 	}
 
 	y_fb_dma = fb ? (u64)fb->base_y.dma_addr : 0;

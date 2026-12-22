@@ -824,6 +824,108 @@ const struct vb2_mem_ops vb2_dma_contig_memops = {
 };
 EXPORT_SYMBOL_GPL(vb2_dma_contig_memops);
 
+/*
+ * The direction to sync a plane in for a CPU access in direction dir: a
+ * mapping that is not bidirectional is synced in its own direction.
+ */
+static enum dma_data_direction vb2_dc_sync_dir(struct vb2_dc_buf *buf,
+					       enum dma_data_direction dir)
+{
+	return buf->dma_dir == DMA_BIDIRECTIONAL ? dir : buf->dma_dir;
+}
+
+/**
+ * vb2_dma_contig_plane_begin_cpu_access() - begin CPU access to a plane
+ * @vb:		buffer the plane belongs to
+ * @plane_no:	plane number
+ * @dir:	direction of the CPU access, as for dma_buf_begin_cpu_access():
+ *		DMA_FROM_DEVICE to read, DMA_TO_DEVICE to write,
+ *		DMA_BIDIRECTIONAL for both
+ *
+ * Makes the memory of a plane coherent for the CPU, so that a driver can read
+ * it through vb2_plane_vaddr() while the buffer is owned by the driver, after
+ * the device wrote to it. This is needed for buffers that are not coherent:
+ * MMAP buffers allocated with V4L2_MEMORY_FLAG_NON_COHERENT, USERPTR buffers,
+ * and DMABUF buffers whose exporter caches them.
+ *
+ * For a DMABUF buffer this waits for the fences of the dma_buf: for a read,
+ * those of its writers only.
+ *
+ * Must be followed by vb2_dma_contig_plane_end_cpu_access() with the same
+ * direction before the device uses the buffer again or the buffer is returned
+ * to userspace.
+ *
+ * Return: 0 on success, -EINVAL for a plane that does not exist or has no
+ * memory, a negative error code from the DMABUF exporter otherwise.
+ */
+int vb2_dma_contig_plane_begin_cpu_access(struct vb2_buffer *vb,
+					  unsigned int plane_no,
+					  enum dma_data_direction dir)
+{
+	struct vb2_dc_buf *buf;
+
+	if (plane_no >= vb->num_planes || !vb->planes[plane_no].mem_priv)
+		return -EINVAL;
+	buf = vb->planes[plane_no].mem_priv;
+
+	if (buf->db_attach)
+		return dma_buf_begin_cpu_access(buf->db_attach->dmabuf, dir);
+
+	if (!buf->non_coherent_mem || !buf->dma_sgt)
+		return 0;
+
+	if (buf->vaddr)
+		invalidate_kernel_vmap_range(buf->vaddr, buf->size);
+	dma_sync_sgtable_for_cpu(buf->dev, buf->dma_sgt,
+				 vb2_dc_sync_dir(buf, dir));
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(vb2_dma_contig_plane_begin_cpu_access);
+
+/**
+ * vb2_dma_contig_plane_end_cpu_access() - end CPU access to a plane
+ * @vb:		buffer the plane belongs to
+ * @plane_no:	plane number
+ * @dir:	direction of the CPU access, as given to
+ *		vb2_dma_contig_plane_begin_cpu_access()
+ *
+ * Makes what the CPU wrote to a plane through vb2_plane_vaddr() visible to
+ * the device and to the cache maintenance done when the buffer is returned
+ * to userspace. Ends the access begun by
+ * vb2_dma_contig_plane_begin_cpu_access(). A driver that writes to a buffer
+ * of a queue whose DMA direction is DMA_FROM_DEVICE must make the queue
+ * bidirectional, as syncing such a buffer for the device may discard what
+ * the CPU wrote.
+ *
+ * Return: 0 on success, -EINVAL for a plane that does not exist or has no
+ * memory, a negative error code from the DMABUF exporter otherwise.
+ */
+int vb2_dma_contig_plane_end_cpu_access(struct vb2_buffer *vb,
+					unsigned int plane_no,
+					enum dma_data_direction dir)
+{
+	struct vb2_dc_buf *buf;
+
+	if (plane_no >= vb->num_planes || !vb->planes[plane_no].mem_priv)
+		return -EINVAL;
+	buf = vb->planes[plane_no].mem_priv;
+
+	if (buf->db_attach)
+		return dma_buf_end_cpu_access(buf->db_attach->dmabuf, dir);
+
+	if (!buf->non_coherent_mem || !buf->dma_sgt)
+		return 0;
+
+	if (buf->vaddr)
+		flush_kernel_vmap_range(buf->vaddr, buf->size);
+	dma_sync_sgtable_for_device(buf->dev, buf->dma_sgt,
+				    vb2_dc_sync_dir(buf, dir));
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(vb2_dma_contig_plane_end_cpu_access);
+
 /**
  * vb2_dma_contig_set_max_seg_size() - configure DMA max segment size
  * @dev:	device for configuring DMA parameters

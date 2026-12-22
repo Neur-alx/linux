@@ -38,10 +38,9 @@ struct mtk_mdp_pix_limit {
 	u16 target_rot_en_h;
 };
 
-/* MT21C is laid out in tiles of 16x32 pixels */
 static struct mtk_mdp_pix_align mtk_mdp_size_align = {
 	.org_w			= 16,
-	.org_h			= 32,
+	.org_h			= 16,
 	.target_w		= 2,
 	.target_h		= 2,
 };
@@ -77,6 +76,14 @@ static const struct mtk_mdp_fmt mtk_mdp_formats[] = {
 		.row_depth	= { 8 },
 		.num_planes	= 1,
 		.num_comp	= 3,
+		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
+				  MTK_MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_NV12,
+		.depth		= { 12 },
+		.row_depth	= { 8 },
+		.num_planes	= 1,
+		.num_comp	= 2,
 		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
 				  MTK_MDP_FMT_FLAG_CAPTURE,
 	}
@@ -180,6 +187,7 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 	const struct mtk_mdp_fmt *fmt;
 	u32 max_w, max_h, align_w, align_h;
 	u32 min_w, min_h, org_w, org_h;
+	u32 bpl, min_bpl, max_bpl;
 	int i;
 
 	fmt = mtk_mdp_find_fmt(pix_mp->pixelformat, f->type);
@@ -231,15 +239,6 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 	org_w = pix_mp->width;
 	org_h = pix_mp->height;
 
-	/*
-	 * A tiled source covers whole tiles: round up, so that the picture
-	 * is not cut, and leave the visible part to the crop rectangle.
-	 */
-	if (fmt->align && V4L2_TYPE_IS_OUTPUT(f->type)) {
-		pix_mp->width = ALIGN(pix_mp->width, align_w);
-		pix_mp->height = ALIGN(pix_mp->height, align_h);
-	}
-
 	mtk_mdp_bound_align_image(&pix_mp->width, min_w, max_w, align_w,
 				  &pix_mp->height, min_h, max_h, align_h);
 
@@ -248,16 +247,43 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 			    org_w, org_h, pix_mp->width, pix_mp->height);
 	pix_mp->num_planes = fmt->num_planes;
 
-	for (i = 0; i < pix_mp->num_planes; ++i) {
-		int bpl = (pix_mp->width * fmt->row_depth[i]) / 8;
-		int sizeimage = (pix_mp->width * pix_mp->height *
-			fmt->depth[i]) / 8;
+	/*
+	 * Lines may be longer than the image is wide, except in the block
+	 * format, whose layout is fixed by the decoder. The firmware sees such
+	 * a frame as one as wide as a line (mtk_mdp_frame_pitch_width()), so a
+	 * line has to meet the width alignment too. The pitch of the chroma
+	 * planes follows from the pitch of the luma plane.
+	 */
+	min_bpl = pix_mp->width * fmt->row_depth[0] / 8;
+	if (fmt->pixelformat == V4L2_PIX_FMT_MT21C) {
+		bpl = min_bpl;
+	} else {
+		max_bpl = max_w * fmt->row_depth[0] / 8;
+		bpl = clamp(pix_mp->plane_fmt[0].bytesperline, min_bpl, max_bpl);
+		bpl = round_up(bpl * 8 / fmt->row_depth[0], align_w) *
+		      fmt->row_depth[0] / 8;
+	}
 
-		pix_mp->plane_fmt[i].bytesperline = bpl;
+	for (i = 0; i < pix_mp->num_planes; ++i) {
+		u32 plane_bpl = bpl * fmt->row_depth[i] / fmt->row_depth[0];
+		u32 sizeimage = plane_bpl * pix_mp->height * fmt->depth[i] /
+				fmt->row_depth[i];
+
+		/*
+		 * A larger sizeimage is kept. For MT21C it has to be: the
+		 * decoder puts the footer of each plane (the sizes of its
+		 * compressed blocks) at the end of the plane size it was
+		 * given, its CAPTURE sizeimage, which is larger than the tiles
+		 * alone. The firmware is given the plane sizes set here, so
+		 * userspace must pass the decoder's CAPTURE sizeimage on the
+		 * OUTPUT queue for the planes to end where the footers are.
+		 */
+		pix_mp->plane_fmt[i].bytesperline = plane_bpl;
 		if (pix_mp->plane_fmt[i].sizeimage < sizeimage)
 			pix_mp->plane_fmt[i].sizeimage = sizeimage;
-		mtk_mdp_dbg(2, "[%d] p%d, bpl:%d, sizeimage:%u (%u)", ctx->id,
-			    i, bpl, pix_mp->plane_fmt[i].sizeimage, sizeimage);
+		mtk_mdp_dbg(2, "[%d] p%d, bpl:%u, sizeimage:%u (%u)", ctx->id,
+			    i, plane_bpl, pix_mp->plane_fmt[i].sizeimage,
+			    sizeimage);
 	}
 
 	return fmt;
@@ -438,27 +464,21 @@ static void mtk_mdp_prepare_addr(struct mtk_mdp_ctx *ctx,
 				 struct mtk_mdp_frame *frame,
 				 struct mtk_mdp_addr *addr)
 {
-	u32 pix_size, planes, i;
+	u32 planes, comps, i;
 
-	pix_size = frame->width * frame->height;
 	planes = min_t(u32, frame->fmt->num_planes, ARRAY_SIZE(addr->addr));
+	comps = min_t(u32, frame->fmt->num_comp, ARRAY_SIZE(addr->addr));
 	for (i = 0; i < planes; i++)
 		addr->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i);
 
-	if (planes == 1) {
-		if (frame->fmt->pixelformat == V4L2_PIX_FMT_YVU420) {
-			addr->addr[1] = (dma_addr_t)(addr->addr[0] + pix_size);
-			addr->addr[2] = (dma_addr_t)(addr->addr[1] +
-					(pix_size >> 2));
-		} else {
-			dev_err(&ctx->mdp_dev->pdev->dev,
-				"Invalid pixelformat:0x%x\n",
-				frame->fmt->pixelformat);
-		}
-	}
-	mtk_mdp_dbg(3, "[%d] planes:%d, size:%d, addr:%p,%p,%p",
-		    ctx->id, planes, pix_size, (void *)addr->addr[0],
-		    (void *)addr->addr[1], (void *)addr->addr[2]);
+	/* The other colour planes of a single-plane format follow plane 0. */
+	for (; i < comps; i++)
+		addr->addr[i] = addr->addr[i - 1] +
+				mtk_mdp_frame_plane_size(frame, i - 1);
+
+	mtk_mdp_dbg(3, "[%d] planes:%d, addr:%pad,%pad,%pad",
+		    ctx->id, comps, &addr->addr[0], &addr->addr[1],
+		    &addr->addr[2]);
 }
 
 static void mtk_mdp_m2m_get_bufs(struct mtk_mdp_ctx *ctx)
@@ -514,6 +534,13 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 		goto worker_end;
 	}
 
+	/* the job description goes into memory the firmware gave at INIT */
+	if (IS_ERR_OR_NULL(ctx->vpu.vsi)) {
+		dev_err(&mdp->pdev->dev, "[%d] no firmware instance\n",
+			ctx->id);
+		goto worker_end;
+	}
+
 	mtk_mdp_m2m_get_bufs(ctx);
 
 	mtk_mdp_hw_set_input_addr(ctx, &ctx->s_frame.addr);
@@ -531,6 +558,9 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 	ret = mtk_mdp_vpu_process(&ctx->vpu);
 	if (ret) {
 		dev_err(&mdp->pdev->dev, "processing failed: %d", ret);
+		/* replies and messages are out of step: no more jobs */
+		if (ret == -EPROTO)
+			mtk_mdp_ctx_state_lock_set(ctx, MTK_MDP_CTX_ERROR);
 		goto worker_end;
 	}
 
@@ -556,6 +586,17 @@ static int mtk_mdp_m2m_queue_setup(struct vb2_queue *vq,
 	int i;
 
 	frame = mtk_mdp_ctx_get_frame(ctx, vq->type);
+
+	/* CREATE_BUFS: the buffers must fit the current format */
+	if (*num_planes) {
+		if (*num_planes != frame->fmt->num_planes)
+			return -EINVAL;
+		for (i = 0; i < frame->fmt->num_planes; i++)
+			if (sizes[i] < frame->payload[i])
+				return -EINVAL;
+		return 0;
+	}
+
 	*num_planes = frame->fmt->num_planes;
 	for (i = 0; i < frame->fmt->num_planes; i++)
 		sizes[i] = frame->payload[i];
@@ -572,6 +613,21 @@ static int mtk_mdp_m2m_buf_prepare(struct vb2_buffer *vb)
 	int i;
 
 	frame = mtk_mdp_ctx_get_frame(ctx, vb->vb2_queue->type);
+
+	/*
+	 * The hardware reads and writes as much of each plane as the format
+	 * says, whatever the buffer: a DMABUF or a buffer from CREATE_BUFS can
+	 * be smaller.
+	 */
+	for (i = 0; i < frame->fmt->num_planes; i++) {
+		if (vb2_plane_size(vb, i) < frame->payload[i]) {
+			dev_dbg(&ctx->mdp_dev->pdev->dev,
+				"[%d] plane %d is %lu bytes, needs %lu\n",
+				ctx->id, i, vb2_plane_size(vb, i),
+				frame->payload[i]);
+			return -EINVAL;
+		}
+	}
 
 	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		for (i = 0; i < frame->fmt->num_planes; i++)
@@ -660,10 +716,8 @@ static int mtk_mdp_m2m_g_fmt_mplane(struct file *file, void *fh,
 		    pix_mp->width, pix_mp->height);
 
 	for (i = 0; i < pix_mp->num_planes; ++i) {
-		pix_mp->plane_fmt[i].bytesperline = (frame->width *
-			frame->fmt->row_depth[i]) / 8;
-		pix_mp->plane_fmt[i].sizeimage = (frame->width *
-			frame->height * frame->fmt->depth[i]) / 8;
+		pix_mp->plane_fmt[i].bytesperline = frame->pitch[i];
+		pix_mp->plane_fmt[i].sizeimage = frame->payload[i];
 
 		mtk_mdp_dbg(2, "[%d] p%d, bpl:%d, sizeimage:%d", ctx->id, i,
 			    pix_mp->plane_fmt[i].bytesperline,
@@ -701,14 +755,18 @@ static int mtk_mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		mtk_mdp_err("[%d] try_fmt failed, type:%d", ctx->id, f->type);
 		return -EINVAL;
 	}
-	frame->fmt = fmt;
 
+	/*
+	 * Allocated buffers have the plane count and sizes of the format they
+	 * were allocated for: no change until they are freed.
+	 */
 	vq = v4l2_m2m_get_vq(ctx->m2m_ctx, f->type);
-	if (vb2_is_streaming(vq)) {
-		dev_info(&ctx->mdp_dev->pdev->dev, "queue %d busy", f->type);
+	if (vb2_is_busy(vq)) {
+		dev_dbg(&ctx->mdp_dev->pdev->dev, "queue %d busy", f->type);
 		return -EBUSY;
 	}
 
+	frame->fmt = fmt;
 	pix_mp = &f->fmt.pix_mp;
 	for (i = 0; i < frame->fmt->num_planes; i++) {
 		frame->payload[i] = pix_mp->plane_fmt[i].sizeimage;
@@ -848,6 +906,7 @@ static int mtk_mdp_m2m_s_selection(struct file *file, void *fh,
 	struct mtk_mdp_ctx *ctx = file_to_ctx(file);
 	struct mtk_mdp_frame *frame;
 	struct v4l2_rect new_r;
+	struct mtk_mdp_variant *variant = ctx->mdp_dev->variant;
 	int ret;
 	bool valid = false;
 
@@ -874,12 +933,24 @@ static int mtk_mdp_m2m_s_selection(struct file *file, void *fh,
 	else
 		frame = &ctx->d_frame;
 
-	/*
-	 * The scaling ratio is not checked here: the other side's size may
-	 * still change, and a client that sets the source crop before the
-	 * destination format would be refused. The firmware refuses an
-	 * unsupported ratio when processing.
-	 */
+	/* Check to see if scaling ratio is within supported range */
+	if (V4L2_TYPE_IS_OUTPUT(s->type))
+		ret = mtk_mdp_check_scaler_ratio(variant, new_r.width,
+			new_r.height, ctx->d_frame.crop.width,
+			ctx->d_frame.crop.height,
+			ctx->ctrls.rotate->val);
+	else
+		ret = mtk_mdp_check_scaler_ratio(variant,
+			ctx->s_frame.crop.width,
+			ctx->s_frame.crop.height, new_r.width,
+			new_r.height, ctx->ctrls.rotate->val);
+
+	if (ret) {
+		dev_info(&ctx->mdp_dev->pdev->dev,
+			"Out of scaler range");
+		return -EINVAL;
+	}
+
 	s->r = new_r;
 	frame->crop = new_r;
 
@@ -1083,20 +1154,20 @@ static int mtk_mdp_m2m_open(struct file *file)
 		goto error_m2m_ctx;
 	}
 	ctx->fh.m2m_ctx = ctx->m2m_ctx;
-	if (mdp->ctx_num++ == 0) {
-		ret = vpu_load_firmware(mdp->vpu_dev);
-		if (ret < 0) {
-			dev_err(&mdp->pdev->dev,
-				"vpu_load_firmware failed %d\n", ret);
-			goto err_load_vpu;
-		}
+	mdp->ctx_num++;
+	/* at every open: a VPU reset stops the firmware that other contexts had */
+	ret = vpu_load_firmware(mdp->vpu_dev);
+	if (ret < 0) {
+		dev_err(&mdp->pdev->dev,
+			"vpu_load_firmware failed %d\n", ret);
+		goto err_load_vpu;
+	}
 
-		ret = mtk_mdp_vpu_register(mdp->pdev);
-		if (ret < 0) {
-			dev_err(&mdp->pdev->dev,
-				"mdp_vpu register failed %d\n", ret);
-			goto err_load_vpu;
-		}
+	ret = mtk_mdp_vpu_register(mdp->pdev);
+	if (ret < 0) {
+		dev_err(&mdp->pdev->dev,
+			"mdp_vpu register failed %d\n", ret);
+		goto err_load_vpu;
 	}
 
 	list_add(&ctx->list, &mdp->ctx_list);
@@ -1142,7 +1213,8 @@ static int mtk_mdp_m2m_release(struct file *file)
 	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
-	mtk_mdp_vpu_deinit(&ctx->vpu);
+	if (mtk_mdp_ctx_state_is_set(ctx, MTK_MDP_VPU_INIT))
+		mtk_mdp_vpu_deinit(&ctx->vpu);
 	mdp->ctx_num--;
 	list_del_init(&ctx->list);
 

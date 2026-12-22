@@ -232,6 +232,7 @@ static int vp8_enc_compose_one_frame(struct venc_vp8_inst *inst,
 	unsigned int ac_tag_size;
 	u8 ac_tag[MAX_AC_TAG_SIZE];
 	u32 tag;
+	int ret;
 
 	bs_frm_size = vp8_enc_read_reg(inst, VENC_BITSTREAM_FRAME_SIZE);
 	bs_hdr_len = vp8_enc_read_reg(inst, VENC_BITSTREAM_HEADER_LEN);
@@ -269,12 +270,18 @@ static int vp8_enc_compose_one_frame(struct venc_vp8_inst *inst,
 	* (2) From the vp8 spec, there is no stuffing byte allowed between the
 	* ac tag, bitstream header and bitstream body.
 	*/
+	ret = mtk_venc_bs_begin_cpu_access(inst->ctx);
+	if (ret)
+		return ret;
 	memmove(bs_buf->va + bs_hdr_len + ac_tag_size,
 		bs_buf->va, bs_frm_size);
 	memcpy(bs_buf->va + ac_tag_size,
 	       inst->work_bufs[VENC_VP8_VPU_WORK_BUF_BS_HEADER].va,
 	       bs_hdr_len);
 	memcpy(bs_buf->va, ac_tag, ac_tag_size);
+	ret = mtk_venc_bs_end_cpu_access(inst->ctx);
+	if (ret)
+		return ret;
 	*bs_size = bs_frm_size + bs_hdr_len + ac_tag_size;
 
 	return 0;

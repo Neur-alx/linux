@@ -394,6 +394,7 @@ static const struct mtk_vcodec_enc_pdata mt8173_avc_pdata = {
 	.min_bitrate = 64,
 	.max_bitrate = 60000000,
 	.core_id = VENC_SYS,
+	.h264_portrait = true,
 };
 
 static const struct mtk_vcodec_enc_pdata mt8173_vp8_pdata = {

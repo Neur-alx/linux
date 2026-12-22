@@ -186,6 +186,10 @@ struct vdec_vp9_vsi {
  * @total_frm_cnt : total frame count, it do not include sub-frames in super
  *	    frame
  * @mem : instance memory information
+ * @sf_bs_copy : the sub-frame of a super frame that is being decoded
+ * @need_key : skip frames up to a key frame (at the start and after a reset)
+ * @refused_keys : key frames the firmware refused in a row while looking for
+ *	the stream header
  */
 struct vdec_vp9_inst {
 	struct mtk_vcodec_mem mv_buf;
@@ -202,6 +206,9 @@ struct vdec_vp9_inst {
 	struct vdec_vp9_vsi *vsi;
 	unsigned int total_frm_cnt;
 	struct mtk_vcodec_mem mem;
+	struct mtk_vcodec_mem sf_bs_copy;
+	bool need_key;
+	unsigned int refused_keys;
 };
 
 static bool vp9_is_sf_ref_fb(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
@@ -358,6 +365,19 @@ static int vp9_get_sf_ref_fb(struct vdec_vp9_inst *inst)
 	return idx;
 }
 
+/* the largest picture the decoder takes */
+static void vp9_max_pic_size(struct vdec_vp9_inst *inst, unsigned int *w,
+			     unsigned int *h)
+{
+	if (!(inst->ctx->dev->dec_capability & VCODEC_CAPABILITY_4K_DISABLED)) {
+		*w = VCODEC_DEC_4K_CODED_WIDTH;
+		*h = VCODEC_DEC_4K_CODED_HEIGHT;
+	} else {
+		*w = MTK_VDEC_MAX_W;
+		*h = MTK_VDEC_MAX_H;
+	}
+}
+
 static bool vp9_alloc_work_buf(struct vdec_vp9_inst *inst)
 {
 	struct vdec_vp9_vsi *vsi = inst->vsi;
@@ -367,15 +387,7 @@ static bool vp9_alloc_work_buf(struct vdec_vp9_inst *inst)
 	unsigned int max_pic_w;
 	unsigned int max_pic_h;
 
-
-	if (!(inst->ctx->dev->dec_capability &
-		VCODEC_CAPABILITY_4K_DISABLED)) {
-		max_pic_w = VCODEC_DEC_4K_CODED_WIDTH;
-		max_pic_h = VCODEC_DEC_4K_CODED_HEIGHT;
-	} else {
-		max_pic_w = MTK_VDEC_MAX_W;
-		max_pic_h = MTK_VDEC_MAX_H;
-	}
+	vp9_max_pic_size(inst, &max_pic_w, &max_pic_h);
 
 	if ((vsi->pic_w > max_pic_w) ||
 		(vsi->pic_h > max_pic_h)) {
@@ -451,6 +463,46 @@ static bool vp9_add_to_fb_disp_list(struct vdec_vp9_inst *inst,
 	return true;
 }
 
+/*
+ * Copy a decoded frame with the CPU. The super frame reference buffers are
+ * coherent, CAPTURE buffers may be cached (V4L2_MEMORY_FLAG_NON_COHERENT, or a
+ * cached DMABUF): the caches have to be invalidated for what the hardware
+ * wrote to the source and cleaned for what the CPU writes to the destination.
+ * The source is only read, so for a DMABUF only its writers are waited for.
+ */
+static void vp9_copy_fb(struct vdec_vp9_inst *inst, struct vdec_fb *dst,
+			struct vdec_fb *src)
+{
+	bool src_cached = !vp9_is_sf_ref_fb(inst, src);
+	bool dst_cached = !vp9_is_sf_ref_fb(inst, dst);
+	int err;
+
+	if (src_cached) {
+		err = mtk_vdec_fb_begin_cpu_access(src, DMA_FROM_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "CPU read access to a frame: %d", err);
+	}
+	if (dst_cached) {
+		err = mtk_vdec_fb_begin_cpu_access(dst, DMA_TO_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "CPU write access to a frame: %d", err);
+	}
+
+	memcpy(dst->base_y.va, src->base_y.va, src->base_y.size);
+	memcpy(dst->base_c.va, src->base_c.va, src->base_c.size);
+
+	if (dst_cached) {
+		err = mtk_vdec_fb_end_cpu_access(dst, DMA_TO_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "ending CPU write access to a frame: %d", err);
+	}
+	if (src_cached) {
+		err = mtk_vdec_fb_end_cpu_access(src, DMA_FROM_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "ending CPU read access to a frame: %d", err);
+	}
+}
+
 /* If any buffer updating is signaled it should be done here. */
 static void vp9_swap_frm_bufs(struct vdec_vp9_inst *inst)
 {
@@ -478,12 +530,7 @@ static void vp9_swap_frm_bufs(struct vdec_vp9_inst *inst)
 			frm_to_show->fb->base_y.size) &&
 			(inst->cur_fb->base_c.size >=
 			frm_to_show->fb->base_c.size)) {
-			memcpy((void *)inst->cur_fb->base_y.va,
-				(void *)frm_to_show->fb->base_y.va,
-				frm_to_show->fb->base_y.size);
-			memcpy((void *)inst->cur_fb->base_c.va,
-				(void *)frm_to_show->fb->base_c.va,
-				frm_to_show->fb->base_c.size);
+			vp9_copy_fb(inst, inst->cur_fb, frm_to_show->fb);
 		} else {
 			/* After resolution change case, current CAPTURE buffer
 			 * may have less buffer size than frm_to_show buffer
@@ -768,6 +815,10 @@ static void vdec_vp9_deinit(void *h_vdec)
 	if (mem->va)
 		mtk_vcodec_mem_free(inst->ctx, mem);
 
+	mem = &inst->sf_bs_copy;
+	if (mem->va)
+		mtk_vcodec_mem_free(inst->ctx, mem);
+
 	vp9_free_all_sf_ref_fb(inst);
 	vp9_free_inst(inst);
 }
@@ -794,6 +845,7 @@ static int vdec_vp9_init(struct mtk_vcodec_dec_ctx *ctx)
 	inst->vsi = (struct vdec_vp9_vsi *)inst->vpu.vsi;
 
 	inst->vsi->show_frame |= BIT(3);
+	inst->need_key = true;
 
 	init_all_fb_lists(inst);
 
@@ -806,12 +858,151 @@ err_deinit_inst:
 	return -EINVAL;
 }
 
+/*
+ * The hardware decodes a sub-frame of a super frame from the start of the
+ * bitstream buffer. The sub-frames after the first are therefore copied to the
+ * start of a buffer of the driver's, not over the start of the OUTPUT buffer,
+ * which may be cached (a DMABUF from a cached heap) and which the hardware
+ * would then read stale, and from which a sub-frame could overlap its copy.
+ */
+static int vp9_copy_sub_frame(struct vdec_vp9_inst *inst,
+			      struct mtk_vcodec_mem *bs, unsigned int idx)
+{
+	struct vdec_vp9_vsi *vsi = inst->vsi;
+	struct mtk_vcodec_mem *mem = &inst->sf_bs_copy;
+	unsigned int off, sz;
+
+	if (idx >= ARRAY_SIZE(vsi->sf_frm_offset))
+		return -EINVAL;
+	off = vsi->sf_frm_offset[idx];
+	sz = vsi->sf_frm_sz[idx];
+	if (off > bs->size || sz > bs->size - off) {
+		mtk_vdec_err(inst->ctx, "sub-frame %u (%u bytes at %u) outside the %zu byte frame",
+			     idx, sz, off, bs->size);
+		return -EINVAL;
+	}
+
+	/*
+	 * The firmware is given the size of the whole frame from the start of
+	 * the copy, and the bitstream reader reads ahead past that.
+	 */
+	if (mem->size < bs->size + MTK_VDEC_BS_TAIL) {
+		if (mem->va)
+			mtk_vcodec_mem_free(inst->ctx, mem);
+		mem->size = ALIGN(bs->size + MTK_VDEC_BS_TAIL, SZ_64K);
+		if (mtk_vcodec_mem_alloc(inst->ctx, mem)) {
+			mem->size = 0;
+			return -ENOMEM;
+		}
+	}
+	memcpy(mem->va, bs->va + off, sz);
+
+	/* the size stays the one of the whole frame, as for the first sub-frame */
+	vsi->bs.va = mem->va;
+	vsi->bs.dma_addr = mem->dma_addr;
+
+	return 0;
+}
+
+/*
+ * Does the buffer start with a key frame? A super frame starts with its first
+ * frame. The uncompressed header begins with frame_marker (2 bits), the
+ * profile (2 bits, and a reserved bit for profile 3), show_existing_frame and
+ * frame_type, which is 0 for a key frame.
+ */
+static bool vp9_is_key_frame(const struct mtk_vcodec_mem *bs)
+{
+	const u8 *p = bs->va;
+	unsigned int bit = 4;
+
+	if (!bs->size || (p[0] >> 6) != 2)
+		return false;
+	if (((p[0] >> 4) & 3) == 3)
+		bit++;
+	if (p[0] & BIT(7 - bit))
+		return false;
+
+	return !(p[0] & BIT(6 - bit));
+}
+
+/* The profile of a frame: profile_low_bit and profile_high_bit after the frame marker. */
+static unsigned int vp9_frame_profile(const struct mtk_vcodec_mem *bs)
+{
+	const u8 *p = bs->va;
+
+	return ((p[0] >> 5) & 1) | ((p[0] >> 3) & 2);
+}
+
+/*
+ * The frame size of a profile 0 key frame (vp9_is_key_frame()), from its
+ * uncompressed header: the first byte, the sync code 49 83 42, the colour
+ * space (3 bits) and, unless it is RGB, which profile 0 does not have, the
+ * colour range (1 bit), then frame_width_minus_1 and frame_height_minus_1
+ * (16 bits each). False if the header is not one of a profile 0 key frame.
+ */
+static bool vp9_key_frame_size(const struct mtk_vcodec_mem *bs, unsigned int *w,
+			       unsigned int *h)
+{
+	const u8 *p = bs->va;
+	u64 bits;
+
+	if (bs->size < 10 || p[1] != 0x49 || p[2] != 0x83 || p[3] != 0x42 ||
+	    (p[4] >> 5) == 7)
+		return false;
+
+	/* bit 4 of byte 4 is the colour range: the size starts at bit 3 */
+	bits = (u64)p[4] << 32 | (u64)p[5] << 24 | p[6] << 16 | p[7] << 8 | p[8];
+	*w = ((bits >> 20) & 0xffff) + 1;
+	*h = ((bits >> 4) & 0xffff) + 1;
+
+	return true;
+}
+
+/* refused key frames in a row after which the stream is taken as undecodable */
+#define VP9_MAX_REFUSED_KEYS	2
+
+/*
+ * Looking for the stream header (no frame buffer yet), the firmware answered
+ * that it cannot parse a profile 0 key frame. A corrupt frame is no stream
+ * header: the decoder waits for the next key frame, as a software decoder
+ * would. A key frame larger than the decoder takes, a second refusal in a
+ * row, a profile the firmware does not decode (profile 2 is refused alike)
+ * and an IPI failure (no answer) stay errors, so that a stream the hardware
+ * cannot decode fails instead of being skipped for ever.
+ */
+static bool vp9_skip_refused_key(struct vdec_vp9_inst *inst,
+				 const struct mtk_vcodec_mem *bs,
+				 const struct vdec_fb *fb)
+{
+	unsigned int w, h, max_w, max_h;
+
+	if (fb || !inst->vpu.fw_refused || !vp9_is_key_frame(bs) ||
+	    vp9_frame_profile(bs))
+		return false;
+
+	vp9_max_pic_size(inst, &max_w, &max_h);
+	if (vp9_key_frame_size(bs, &w, &h) && (w > max_w || h > max_h)) {
+		mtk_vdec_err(inst->ctx, "key frame of %ux%u refused: larger than %ux%u",
+			     w, h, max_w, max_h);
+		return false;
+	}
+
+	if (++inst->refused_keys >= VP9_MAX_REFUSED_KEYS) {
+		mtk_vdec_err(inst->ctx, "%u key frames refused in a row",
+			     inst->refused_keys);
+		return false;
+	}
+
+	return true;
+}
+
 static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			   struct vdec_fb *fb, bool *res_chg)
 {
 	int ret = 0;
 	struct vdec_vp9_inst *inst = (struct vdec_vp9_inst *)h_vdec;
 	struct vdec_vp9_vsi *vsi = inst->vsi;
+	const u8 *hdr;
 	u32 data[3];
 	int i;
 
@@ -820,6 +1011,8 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if ((bs == NULL) && (fb == NULL)) {
 		mtk_vdec_debug(inst->ctx, "[EOS]");
 		vp9_reset(inst);
+		inst->need_key = true;
+		inst->refused_keys = 0;
 		return ret;
 	}
 
@@ -830,12 +1023,28 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	mtk_vdec_debug(inst->ctx, "Input BS Size = %zu", bs->size);
 
+	/*
+	 * After a reset the firmware has no reference frames, and given an
+	 * inter frame it reports a bogus frame size and super frame layout.
+	 */
+	if (inst->need_key) {
+		if (!vp9_is_key_frame(bs)) {
+			mtk_vdec_debug(inst->ctx, "frame skipped, waiting for a key frame");
+			if (fb)
+				vp9_add_to_fb_free_list(inst, fb);
+			return 0;
+		}
+		inst->need_key = false;
+	}
+
+	/* the firmware gets the first bytes of the buffer the last sub-frame was in */
+	hdr = bs->va;
 	while (1) {
 		struct vdec_fb *cur_fb = NULL;
 
-		data[0] = *((unsigned int *)bs->va);
-		data[1] = *((unsigned int *)(bs->va + 4));
-		data[2] = *((unsigned int *)(bs->va + 8));
+		data[0] = *((unsigned int *)hdr);
+		data[1] = *((unsigned int *)(hdr + 4));
+		data[2] = *((unsigned int *)(hdr + 8));
 
 		vsi->bs = *bs;
 
@@ -857,12 +1066,10 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		} else {
 			if ((vsi->sf_frm_cnt > 0) &&
 				(vsi->sf_frm_idx < vsi->sf_frm_cnt)) {
-				unsigned int idx = vsi->sf_frm_idx;
-
-				memcpy((void *)bs->va,
-					(void *)(bs->va +
-					vsi->sf_frm_offset[idx]),
-					vsi->sf_frm_sz[idx]);
+				ret = vp9_copy_sub_frame(inst, bs, vsi->sf_frm_idx);
+				if (ret)
+					goto DECODE_ERROR;
+				hdr = inst->sf_bs_copy.va;
 			}
 		}
 
@@ -871,9 +1078,27 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 		ret = vpu_dec_start(&inst->vpu, data, 3);
 		if (ret) {
-			mtk_vdec_err(inst->ctx, "vpu_dec_start failed");
+			mtk_vdec_err(inst->ctx, "vpu_dec_start failed: %d", ret);
+			if (vp9_skip_refused_key(inst, bs, fb)) {
+				mtk_vdec_err(inst->ctx,
+					     "key frame refused, waiting for the next one");
+				/*
+				 * What the firmware made of the refused frame's
+				 * super frame index must not apply to the next
+				 * key frame. Not vp9_reset(): before the stream
+				 * header it would allocate super frame reference
+				 * buffers of no size.
+				 */
+				vsi->sf_init = 0;
+				vsi->sf_frm_cnt = 0;
+				vsi->sf_frm_idx = 0;
+				inst->need_key = true;
+				return 0;
+			}
 			goto DECODE_ERROR;
 		}
+		if (!fb)
+			inst->refused_keys = 0;
 
 		if (vsi->show_frame & BIT(1)) {
 			memset(inst->seg_id_buf.va, 0, inst->seg_id_buf.size);
@@ -962,7 +1187,8 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	inst->total_frm_cnt++;
 
 DECODE_ERROR:
-	if (ret < 0)
+	/* also for a positive error, the status the firmware returned */
+	if (ret)
 		vp9_add_to_fb_free_list(inst, fb);
 
 	return ret;

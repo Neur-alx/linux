@@ -295,7 +295,8 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 {
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
 	int tmp_w, tmp_h;
-	unsigned int max_width, max_height;
+	unsigned int max_width, max_height, bpl;
+	unsigned int min_width = MTK_VENC_MIN_W, min_height = MTK_VENC_MIN_H;
 
 	pix_fmt_mp->field = V4L2_FIELD_NONE;
 
@@ -307,8 +308,23 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 		max_height = MTK_VENC_HD_MAX_H;
 	}
 
-	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
-	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
+	/*
+	 * The MT8173 H.264 encoder also takes frames in portrait orientation,
+	 * the landscape limits turned by 90 degrees: MediaTek's own Android
+	 * software for it advertised the encoder as able to swap width and
+	 * height. Clients that rotate frames before encoding them rely on
+	 * that. Only known for its firmware without 4K support.
+	 */
+	if (ctx->dev->venc_pdata->h264_portrait &&
+	    !(ctx->dev->enc_capability & MTK_VENC_4K_CAPABILITY_ENABLE) &&
+	    ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264 &&
+	    pix_fmt_mp->height > pix_fmt_mp->width) {
+		swap(max_width, max_height);
+		swap(min_width, min_height);
+	}
+
+	pix_fmt_mp->height = clamp(pix_fmt_mp->height, min_height, max_height);
+	pix_fmt_mp->width = clamp(pix_fmt_mp->width, min_width, max_width);
 
 	/* find next closer width align 16, height align 32, size align
 	 * 64 rectangle
@@ -316,10 +332,10 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	tmp_w = pix_fmt_mp->width;
 	tmp_h = pix_fmt_mp->height;
 	v4l_bound_align_image(&pix_fmt_mp->width,
-			      MTK_VENC_MIN_W,
+			      min_width,
 			      max_width, 4,
 			      &pix_fmt_mp->height,
-			      MTK_VENC_MIN_H,
+			      min_height,
 			      max_height, 5, 6);
 
 	if (pix_fmt_mp->width < tmp_w && (pix_fmt_mp->width + 16) <= max_width)
@@ -334,28 +350,32 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			  pix_fmt_mp->plane_fmt[0].sizeimage,
 			  pix_fmt_mp->plane_fmt[1].sizeimage);
 
+	/*
+	 * The hardware reads the luma plane with a pitch of the buffer width
+	 * given to the firmware, and the chroma planes with the matching pitch,
+	 * so a larger bytesperline can be honoured. It is aligned like the
+	 * width. Every plane is followed by padding the hardware may read.
+	 */
+	bpl = clamp(ALIGN(pix_fmt_mp->plane_fmt[0].bytesperline, 16),
+		    pix_fmt_mp->width, max_width);
+
 	pix_fmt_mp->num_planes = fmt->num_planes;
 	pix_fmt_mp->plane_fmt[0].sizeimage =
-			pix_fmt_mp->width * pix_fmt_mp->height +
-			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
-	pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
+			bpl * pix_fmt_mp->height + bpl * 2 * 16;
+	pix_fmt_mp->plane_fmt[0].bytesperline = bpl;
 
 	if (pix_fmt_mp->num_planes == 2) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
-			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 +
-			(ALIGN(pix_fmt_mp->width, 16) * 16);
+			(bpl * pix_fmt_mp->height) / 2 + bpl * 16;
 		pix_fmt_mp->plane_fmt[2].sizeimage = 0;
-		pix_fmt_mp->plane_fmt[1].bytesperline =
-						pix_fmt_mp->width;
+		pix_fmt_mp->plane_fmt[1].bytesperline = bpl;
 		pix_fmt_mp->plane_fmt[2].bytesperline = 0;
 	} else if (pix_fmt_mp->num_planes == 3) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
 		pix_fmt_mp->plane_fmt[2].sizeimage =
-			(pix_fmt_mp->width * pix_fmt_mp->height) / 4 +
-			((ALIGN(pix_fmt_mp->width, 16) / 2) * 16);
+			(bpl * pix_fmt_mp->height) / 4 + (bpl / 2) * 16;
 		pix_fmt_mp->plane_fmt[1].bytesperline =
-			pix_fmt_mp->plane_fmt[2].bytesperline =
-			pix_fmt_mp->width / 2;
+			pix_fmt_mp->plane_fmt[2].bytesperline = bpl / 2;
 	}
 
 	pix_fmt_mp->flags = 0;
@@ -392,8 +412,8 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	/* Config visible resolution */
 	param->width = q_data_src->visible_width;
 	param->height = q_data_src->visible_height;
-	/* Config coded resolution */
-	param->buf_width = q_data_src->coded_width;
+	/* Config coded resolution, the buffer width is the luma pitch */
+	param->buf_width = q_data_src->bytesperline[0];
 	param->buf_height = q_data_src->coded_height;
 	param->frm_rate = enc_params->framerate_num /
 			enc_params->framerate_denom;
@@ -726,6 +746,9 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 			mtk_v4l2_venc_dbg(1, ctx, "Capture stream is off. No need to flush.");
 			return 0;
 		}
+		/* already stopped by an earlier drain */
+		if (ctx->has_stopped)
+			return 0;
 		ctx->is_flushing = true;
 		v4l2_m2m_buf_queue(ctx->m2m_ctx, &ctx->empty_flush_buf.vb);
 		v4l2_m2m_try_schedule(ctx->m2m_ctx);
@@ -733,6 +756,10 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 
 	case V4L2_ENC_CMD_START:
 		vb2_clear_last_buffer_dequeued(dst_vq);
+		if (ctx->has_stopped) {
+			WRITE_ONCE(ctx->has_stopped, false);
+			v4l2_m2m_try_schedule(ctx->m2m_ctx);
+		}
 		break;
 
 	default:
@@ -740,6 +767,17 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 	}
 
 	return 0;
+}
+
+static int vidioc_venc_subscribe_evt(struct v4l2_fh *fh,
+				     const struct v4l2_event_subscription *sub)
+{
+	switch (sub->type) {
+	case V4L2_EVENT_EOS:
+		return v4l2_event_subscribe(fh, sub, 2, NULL);
+	default:
+		return v4l2_ctrl_subscribe_event(fh, sub);
+	}
 }
 
 const struct v4l2_ioctl_ops mtk_venc_ioctl_ops = {
@@ -759,7 +797,7 @@ const struct v4l2_ioctl_ops mtk_venc_ioctl_ops = {
 	.vidioc_try_fmt_vid_cap_mplane	= vidioc_try_fmt_vid_cap_mplane,
 	.vidioc_try_fmt_vid_out_mplane	= vidioc_try_fmt_vid_out_mplane,
 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
-	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
+	.vidioc_subscribe_event		= vidioc_venc_subscribe_evt,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 
 	.vidioc_s_parm			= vidioc_venc_s_parm,
@@ -815,9 +853,18 @@ static int vb2ops_venc_buf_prepare(struct vb2_buffer *vb)
 	int i;
 
 	for (i = 0; i < q_data->fmt->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < q_data->sizeimage[i]) {
-			mtk_v4l2_venc_err(ctx, "data will not fit into plane %d (%lu < %d)",
-					  i, vb2_plane_size(vb, i), q_data->sizeimage[i]);
+		unsigned int offset = vb->planes[i].data_offset;
+		unsigned long size = vb2_plane_size(vb, i);
+
+		if (!IS_ALIGNED(offset, MTK_VENC_PLANE_ADDR_ALIGN)) {
+			mtk_v4l2_venc_err(ctx, "plane %d data offset %u is not %u-byte aligned",
+					  i, offset, MTK_VENC_PLANE_ADDR_ALIGN);
+			return -EINVAL;
+		}
+
+		if (offset > size || size - offset < q_data->sizeimage[i]) {
+			mtk_v4l2_venc_err(ctx, "data will not fit into plane %d (%lu - %u < %d)",
+					  i, size, offset, q_data->sizeimage[i]);
 			return -EINVAL;
 		}
 	}
@@ -857,7 +904,7 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	/* Once state turn into MTK_STATE_ABORT, we need stop_streaming
 	  * to clear it
 	  */
-	if ((ctx->state == MTK_STATE_ABORT) || (ctx->state == MTK_STATE_FREE)) {
+	if (ctx->state == MTK_STATE_ABORT) {
 		ret = -EIO;
 		goto err_start_stream;
 	}
@@ -869,6 +916,24 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	} else {
 		if (!vb2_start_streaming_called(&ctx->m2m_ctx->out_q_ctx.q))
 			return 0;
+	}
+
+	/*
+	 * The encoder instance is created when the coded format is set, and
+	 * released when both queues stop streaming. Create it here if the
+	 * client streams with the default coded format, or again after it
+	 * has stopped both queues.
+	 */
+	if (ctx->state == MTK_STATE_FREE) {
+		u32 fourcc = ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc;
+
+		ret = venc_if_init(ctx, fourcc);
+		if (ret) {
+			mtk_v4l2_venc_err(ctx, "venc_if_init failed=%d, codec type=%x",
+					  ret, fourcc);
+			goto err_start_stream;
+		}
+		ctx->state = MTK_STATE_INIT;
 	}
 
 	mtk_venc_set_param(ctx, &param);
@@ -922,6 +987,14 @@ static void vb2ops_venc_stop_streaming(struct vb2_queue *q)
 	int ret;
 
 	mtk_v4l2_venc_dbg(2, ctx, "[%d]-> type=%d", ctx->id, q->type);
+
+	/*
+	 * STREAMOFF of either queue restarts an encoder stopped by a drain.
+	 * vb2 forgets the LAST buffer of the CAPTURE queue when it stops.
+	 */
+	if (ctx->has_stopped && V4L2_TYPE_IS_OUTPUT(q->type))
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->m2m_ctx));
+	WRITE_ONCE(ctx->has_stopped, false);
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		while ((dst_buf = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx))) {
@@ -1021,9 +1094,11 @@ static int mtk_venc_encode_header(void *priv)
 			  ctx->id, dst_buf->vb2_buf.index, bs_buf.va,
 			  (u64)bs_buf.dma_addr, bs_buf.size);
 
+	ctx->bs_vb = &dst_buf->vb2_buf;
 	ret = venc_if_encode(ctx,
 			VENC_START_OPT_ENCODE_SEQUENCE_HEADER,
 			NULL, &bs_buf, &enc_result);
+	ctx->bs_vb = NULL;
 
 	if (ret) {
 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
@@ -1145,18 +1220,35 @@ static void mtk_venc_worker(struct work_struct *work)
 	 * is dequeued.
 	 */
 	if (src_buf == &ctx->empty_flush_buf.vb) {
+		static const struct v4l2_event ev_eos = {
+			.type = V4L2_EVENT_EOS,
+		};
+
+		/*
+		 * The drain is complete: OUTPUT buffers queued from now on are
+		 * not encoded until the encoder is restarted.
+		 */
+		WRITE_ONCE(ctx->has_stopped, true);
 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
 		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
+		v4l2_event_queue_fh(&ctx->fh, &ev_eos);
 		v4l2_m2m_job_finish(ctx->dev->m2m_dev_enc, ctx->m2m_ctx);
 		return;
 	}
 
+	/*
+	 * A plane of an input frame starts data_offset bytes into its buffer,
+	 * so that the planes of one frame can share a single buffer.
+	 */
 	for (i = 0; i < src_buf->vb2_buf.num_planes ; i++) {
+		struct vb2_plane *plane = &src_buf->vb2_buf.planes[i];
+
 		frm_buf.fb_addr[i].dma_addr =
-				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i);
+				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i) +
+				plane->data_offset;
 		frm_buf.fb_addr[i].size =
-				(size_t)src_buf->vb2_buf.planes[i].length;
+				(size_t)(plane->length - plane->data_offset);
 	}
 	bs_buf.va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
 	bs_buf.dma_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
@@ -1168,8 +1260,10 @@ static void mtk_venc_worker(struct work_struct *work)
 			  (u64)frm_buf.fb_addr[1].dma_addr, frm_buf.fb_addr[1].size,
 			  (u64)frm_buf.fb_addr[2].dma_addr, frm_buf.fb_addr[2].size);
 
+	ctx->bs_vb = &dst_buf->vb2_buf;
 	ret = venc_if_encode(ctx, VENC_START_OPT_ENCODE_FRAME,
 			     &frm_buf, &bs_buf, &enc_result);
+	ctx->bs_vb = NULL;
 
 	dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
 	dst_buf->timecode = src_buf->timecode;
@@ -1220,6 +1314,10 @@ static int m2mops_venc_job_ready(void *m2m_priv)
 		mtk_v4l2_venc_dbg(3, ctx, "[%d]Not ready: state=0x%x.", ctx->id, ctx->state);
 		return 0;
 	}
+
+	/* stopped after a drain, until restarted */
+	if (READ_ONCE(ctx->has_stopped))
+		return 0;
 
 	return 1;
 }
@@ -1395,6 +1493,11 @@ int mtk_vcodec_enc_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock		= &ctx->q_mutex;
 	dst_vq->dev		= &ctx->dev->plat_dev->dev;
+	/*
+	 * The CPU writes to the bitstream too (mtk_venc_bs_begin_cpu_access()):
+	 * syncing a DMA_FROM_DEVICE buffer for the device may discard that.
+	 */
+	dst_vq->bidirectional	= 1;
 
 	return vb2_queue_init(dst_vq);
 }
@@ -1413,6 +1516,68 @@ int mtk_venc_lock(struct mtk_vcodec_enc_ctx *ctx)
 
 	mutex_lock(&dev->enc_mutex);
 	return 0;
+}
+
+/**
+ * mtk_venc_bs_begin_cpu_access - begin CPU access to the bitstream buffer
+ * @ctx: the context, in venc_if_encode()
+ *
+ * The encoders finish some bitstreams with the CPU, through the kernel mapping
+ * of the CAPTURE buffer: the VP8 encoder moves the frame the hardware wrote
+ * behind the frame tag and header, the H.264 encoder appends the PPS to the SPS
+ * the hardware wrote and writes filler data and skipped frames. An imported
+ * DMABUF of an exporter that caches it, or a USERPTR buffer, is not coherent:
+ * the CPU only sees what the hardware wrote after its caches were invalidated,
+ * and what the CPU wrote only reaches the memory once they are cleaned. vb2
+ * does neither for a DMABUF, and for a USERPTR buffer only at QBUF and DQBUF.
+ *
+ * To be called after the hardware wrote to the buffer and before the CPU reads
+ * or writes it, and followed by mtk_venc_bs_end_cpu_access() once the CPU is
+ * done. The whole buffer is synced for reading and writing: a CPU write that
+ * does not cover whole cache lines also reads the rest of them. Coherent
+ * buffers (MMAP) need nothing and are not touched.
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int mtk_venc_bs_begin_cpu_access(struct mtk_vcodec_enc_ctx *ctx)
+{
+	int ret;
+
+	if (WARN_ON(!ctx->bs_vb))
+		return -EINVAL;
+
+	ret = vb2_dma_contig_plane_begin_cpu_access(ctx->bs_vb, 0,
+						    DMA_BIDIRECTIONAL);
+	if (ret)
+		mtk_v4l2_venc_err(ctx, "[%d] CPU access to bitstream buffer %d: %d",
+				  ctx->id, ctx->bs_vb->index, ret);
+
+	return ret;
+}
+
+/**
+ * mtk_venc_bs_end_cpu_access - end CPU access to the bitstream buffer
+ * @ctx: the context, in venc_if_encode()
+ *
+ * Makes what the CPU wrote to the bitstream buffer visible to the hardware and
+ * to userspace. Ends the access begun by mtk_venc_bs_begin_cpu_access().
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int mtk_venc_bs_end_cpu_access(struct mtk_vcodec_enc_ctx *ctx)
+{
+	int ret;
+
+	if (WARN_ON(!ctx->bs_vb))
+		return -EINVAL;
+
+	ret = vb2_dma_contig_plane_end_cpu_access(ctx->bs_vb, 0,
+						  DMA_BIDIRECTIONAL);
+	if (ret)
+		mtk_v4l2_venc_err(ctx, "[%d] ending CPU access to bitstream buffer %d: %d",
+				  ctx->id, ctx->bs_vb->index, ret);
+
+	return ret;
 }
 
 void mtk_vcodec_enc_release(struct mtk_vcodec_enc_ctx *ctx)

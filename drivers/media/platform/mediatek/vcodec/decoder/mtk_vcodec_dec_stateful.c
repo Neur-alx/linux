@@ -80,6 +80,7 @@ static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_dec_ctx *ctx)
 				  ctx->id, disp_frame_buffer->status,
 				  vb->vb2_buf.index, dstbuf->queued_in_vb2);
 
+		vb->sequence = ctx->cap_sequence++;
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_DONE);
 		ctx->decoded_frame_cnt++;
 	}
@@ -190,7 +191,71 @@ static void mtk_vdec_queue_res_chg_event(struct mtk_vcodec_dec_ctx *ctx)
 	};
 
 	mtk_v4l2_vdec_dbg(1, ctx, "[%d]", ctx->id);
+	ctx->res_chg_pending = true;
 	v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+}
+
+/*
+ * The bitstream in an OUTPUT buffer, which starts data_offset bytes into the
+ * plane. The decoders take a bitstream at a 64-byte aligned address only (see
+ * vdec_if_decode()), so one that data_offset moves off that alignment is
+ * copied to the start of a buffer of the driver's, with room after it for the
+ * read-ahead of the bitstream reader (MTK_VDEC_BS_TAIL). So is one that ends
+ * closer than that to the end of its plane, where the next IOVA page need not
+ * be mapped.
+ *
+ * The decoders also read the bitstream with the CPU (H.264 NAL units, VP8 and
+ * VP9 frame headers, the VP9 super frame index), and the copy is made with
+ * it: the CPU access to the plane is begun here and ended by
+ * mtk_vdec_put_bs(), after the decoder is done with the bitstream, so that an
+ * imported DMABUF whose exporter caches it is read as its writer left it.
+ */
+static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
+			   struct vb2_v4l2_buffer *src_buf,
+			   struct mtk_vcodec_mem *bs)
+{
+	struct vb2_plane *plane = &src_buf->vb2_buf.planes[0];
+	struct mtk_vcodec_mem *copy = &ctx->bs_copy;
+	int ret;
+
+	bs->va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
+	if (!bs->va)
+		return -EFAULT;
+	ret = vb2_dma_contig_plane_begin_cpu_access(&src_buf->vb2_buf, 0,
+						    DMA_FROM_DEVICE);
+	if (ret)
+		return ret;
+	bs->va += plane->data_offset;
+	bs->dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0) +
+		       plane->data_offset;
+	bs->size = plane->bytesused - plane->data_offset;
+
+	if (IS_ALIGNED(bs->dma_addr, 64) &&
+	    plane->length - plane->bytesused >= MTK_VDEC_BS_TAIL)
+		return 0;
+
+	if (copy->size < bs->size + MTK_VDEC_BS_TAIL) {
+		if (copy->va)
+			mtk_vcodec_mem_free(ctx, copy);
+		copy->size = ALIGN(bs->size + MTK_VDEC_BS_TAIL, SZ_64K);
+		if (mtk_vcodec_mem_alloc(ctx, copy)) {
+			copy->size = 0;
+			vb2_dma_contig_plane_end_cpu_access(&src_buf->vb2_buf, 0,
+							    DMA_FROM_DEVICE);
+			return -ENOMEM;
+		}
+	}
+	memcpy(copy->va, bs->va, bs->size);
+	bs->va = copy->va;
+	bs->dma_addr = copy->dma_addr;
+
+	return 0;
+}
+
+/* ends the CPU access to the bitstream begun by mtk_vdec_get_bs() */
+static void mtk_vdec_put_bs(struct vb2_v4l2_buffer *src_buf)
+{
+	vb2_dma_contig_plane_end_cpu_access(&src_buf->vb2_buf, 0, DMA_FROM_DEVICE);
 }
 
 static int mtk_vdec_flush_decoder(struct mtk_vcodec_dec_ctx *ctx)
@@ -206,34 +271,6 @@ static int mtk_vdec_flush_decoder(struct mtk_vcodec_dec_ctx *ctx)
 	clean_free_buffer(ctx);
 
 	return 0;
-}
-
-/*
- * Return an empty CAPTURE buffer flagged LAST: the end of the frames decoded
- * before a resolution change. Without it a client following
- * dev-decoder.rst waits for it forever and never reallocates.
- */
-static void mtk_vdec_return_last_buf(struct mtk_vcodec_dec_ctx *ctx)
-{
-	struct vb2_v4l2_buffer *dst_buf;
-	struct mtk_video_dec_buf *dst_buf_info;
-	unsigned int i;
-
-	dst_buf = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx);
-	if (!dst_buf) {
-		ctx->last_buf_pending = true;
-		return;
-	}
-
-	dst_buf_info = container_of(dst_buf, struct mtk_video_dec_buf, m2m_buf.vb);
-	mutex_lock(&ctx->lock);
-	dst_buf_info->used = false;
-	mutex_unlock(&ctx->lock);
-
-	for (i = 0; i < dst_buf->vb2_buf.num_planes; i++)
-		vb2_set_plane_payload(&dst_buf->vb2_buf, i, 0);
-	dst_buf->flags |= V4L2_BUF_FLAG_LAST;
-	v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
 }
 
 static void mtk_vdec_update_fmt(struct mtk_vcodec_dec_ctx *ctx,
@@ -281,10 +318,6 @@ static int mtk_vdec_pic_info_update(struct mtk_vcodec_dec_ctx *ctx)
 	    ctx->picinfo.cap_fourcc != 0)
 		mtk_vdec_update_fmt(ctx, ctx->picinfo.cap_fourcc);
 
-	if (ctx->last_decoded_picinfo.pic_w == ctx->picinfo.pic_w ||
-	    ctx->last_decoded_picinfo.pic_h == ctx->picinfo.pic_h)
-		return 0;
-
 	mtk_v4l2_vdec_dbg(1, ctx, "[%d]-> new(%d,%d), old(%d,%d), real(%d,%d)", ctx->id,
 			  ctx->last_decoded_picinfo.pic_w,
 			  ctx->last_decoded_picinfo.pic_h, ctx->picinfo.pic_w,
@@ -302,6 +335,10 @@ static int mtk_vdec_pic_info_update(struct mtk_vcodec_dec_ctx *ctx)
 
 static void mtk_vdec_worker(struct work_struct *work)
 {
+	static const struct v4l2_event ev_eos = {
+		.type = V4L2_EVENT_EOS,
+	};
+
 	struct mtk_vcodec_dec_ctx *ctx =
 		container_of(work, struct mtk_vcodec_dec_ctx, decode_work);
 	struct mtk_vcodec_dec_dev *dev = ctx->dev;
@@ -357,13 +394,28 @@ static void mtk_vdec_worker(struct work_struct *work)
 		dst_buf_info->used = false;
 		mutex_unlock(&ctx->lock);
 
-		vdec_if_decode(ctx, NULL, NULL, &res_chg);
-		clean_display_buffer(ctx);
+		/* before the stream header there is nothing to flush */
+		if (ctx->state >= MTK_STATE_HEADER) {
+			vdec_if_decode(ctx, NULL, NULL, &res_chg);
+			clean_display_buffer(ctx);
+		}
 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
 		if (ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes == 2)
 			vb2_set_plane_payload(&dst_buf->vb2_buf, 1, 0);
 		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+		/*
+		 * The drain is complete: OUTPUT buffers queued from now on are
+		 * not decoded until the decoder is restarted. Both change under
+		 * ctx->lock, so that a DECODER_CMD sees either the drain or the
+		 * stopped decoder.
+		 */
+		mutex_lock(&ctx->lock);
+		WRITE_ONCE(ctx->has_stopped, true);
+		WRITE_ONCE(ctx->is_flushing, false);
+		mutex_unlock(&ctx->lock);
+		dst_buf->sequence = ctx->cap_sequence++;
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
+		v4l2_event_queue_fh(&ctx->fh, &ev_eos);
 		clean_free_buffer(ctx);
 		v4l2_m2m_job_finish(dev->m2m_dev_dec, ctx->m2m_ctx);
 		return;
@@ -372,10 +424,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 	src_buf_info =
 		container_of(src_buf, struct mtk_video_dec_buf, m2m_buf.vb);
 
-	buf.va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
-	buf.dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
-	buf.size = (size_t)src_buf->vb2_buf.planes[0].bytesused;
-	if (!buf.va) {
+	if (mtk_vdec_get_bs(ctx, src_buf, &buf)) {
 		v4l2_m2m_job_finish(dev->m2m_dev_dec, ctx->m2m_ctx);
 		mtk_v4l2_vdec_err(ctx, "[%d] id=%d src_addr is NULL!!", ctx->id,
 				  src_buf->vb2_buf.index);
@@ -391,6 +440,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 	src_buf_info->used = true;
 
 	ret = vdec_if_decode(ctx, &buf, pfb, &res_chg);
+	mtk_vdec_put_bs(src_buf);
 
 	if (ret) {
 		mtk_v4l2_vdec_err(ctx,
@@ -403,6 +453,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 			src_buf_info->error = true;
 			mutex_unlock(&ctx->lock);
 		}
+		src_buf->sequence = ctx->out_sequence++;
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
 	} else if (!res_chg) {
 		/*
@@ -410,6 +461,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 		 * when decode success without resolution change
 		 */
 		src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+		src_buf->sequence = ctx->out_sequence++;
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
 	}
 
@@ -431,26 +483,114 @@ static void mtk_vdec_worker(struct work_struct *work)
 		 * before the resolution change point ready to be
 		 * dequeued on the CAPTURE queue, the driver sends a
 		 * V4L2_EVENT_SOURCE_CHANGE event for source change
-		 * type V4L2_EVENT_SRC_CH_RESOLUTION, then returns the
-		 * LAST buffer, so a client that sees LAST finds the
-		 * event already queued.
+		 * type V4L2_EVENT_SRC_CH_RESOLUTION
 		 */
 		mtk_vdec_queue_res_chg_event(ctx);
-		mtk_vdec_return_last_buf(ctx);
 	}
 	v4l2_m2m_job_finish(dev->m2m_dev_dec, ctx->m2m_ctx);
 }
 
-static void vb2ops_vdec_stateful_buf_queue(struct vb2_buffer *vb)
+/**
+ * mtk_vdec_stateful_find_header - look for the stream header
+ * @ctx: the decoder context, before the stream header was found (MTK_STATE_INIT)
+ *
+ * Parses the OUTPUT buffers at the head of the queue: those without a stream
+ * header are returned, the first one with it stays queued to be decoded, and
+ * the resolution change is signalled. Buffers queued during a drain or while
+ * the decoder is stopped after one wait for the restart.
+ */
+void mtk_vdec_stateful_find_header(struct mtk_vcodec_dec_ctx *ctx)
 {
 	struct vb2_v4l2_buffer *src_buf;
 	struct mtk_vcodec_mem src_mem;
 	bool res_chg = false;
 	int ret;
 	unsigned int dpbsize = 1, i;
+	struct mtk_q_data *dst_q_data;
+
+	while (ctx->state == MTK_STATE_INIT && !READ_ONCE(ctx->has_stopped)) {
+		src_buf = v4l2_m2m_next_src_buf(ctx->m2m_ctx);
+		if (!src_buf || src_buf == &ctx->empty_flush_buf.vb)
+			return;
+
+		ret = mtk_vdec_get_bs(ctx, src_buf, &src_mem);
+		if (ret) {
+			mtk_v4l2_vdec_err(ctx, "[%d] id=%d no bitstream: %d", ctx->id,
+					  src_buf->vb2_buf.index, ret);
+			src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+			src_buf->sequence = ctx->out_sequence++;
+			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+			continue;
+		}
+		mtk_v4l2_vdec_dbg(2, ctx, "[%d] buf id=%d va=%p dma=%pad size=%zx", ctx->id,
+				  src_buf->vb2_buf.index, src_mem.va, &src_mem.dma_addr,
+				  src_mem.size);
+
+		ret = vdec_if_decode(ctx, &src_mem, NULL, &res_chg);
+		mtk_vdec_put_bs(src_buf);
+		if (ret || !res_chg) {
+			/*
+			 * fb == NULL means to parse SPS/PPS header or
+			 * resolution info in src_mem. Decode can fail
+			 * if there is no SPS header or picture info
+			 * in bs
+			 */
+
+			src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+			src_buf->sequence = ctx->out_sequence++;
+			if (ret == -EIO) {
+				mtk_v4l2_vdec_err(ctx,
+						  "[%d] Unrecoverable error in vdec_if_decode.",
+						  ctx->id);
+				ctx->state = MTK_STATE_ABORT;
+				v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+			} else {
+				v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
+			}
+			mtk_v4l2_vdec_dbg(ret ? 0 : 1, ctx,
+					  "[%d] decode() src_buf=%d, size=%zu, fail=%d, res_chg=%d",
+					  ctx->id, src_buf->vb2_buf.index, src_mem.size, ret,
+					  res_chg);
+			continue;
+		}
+
+		if (vdec_if_get_param(ctx, GET_PARAM_PIC_INFO, &ctx->picinfo)) {
+			mtk_v4l2_vdec_err(ctx,
+					  "[%d]Error!! Cannot get param : GET_PARAM_PICTURE_INFO ERR",
+					  ctx->id);
+			return;
+		}
+
+		ctx->last_decoded_picinfo = ctx->picinfo;
+		dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
+		for (i = 0; i < dst_q_data->fmt->num_planes; i++) {
+			dst_q_data->sizeimage[i] = ctx->picinfo.fb_sz[i];
+			dst_q_data->bytesperline[i] = ctx->picinfo.buf_w;
+		}
+
+		mtk_v4l2_vdec_dbg(2, ctx,
+				  "[%d] init OK wxh=%dx%d pic wxh=%dx%d sz[0]=0x%x sz[1]=0x%x",
+				  ctx->id, ctx->picinfo.buf_w, ctx->picinfo.buf_h,
+				  ctx->picinfo.pic_w, ctx->picinfo.pic_h,
+				  dst_q_data->sizeimage[0], dst_q_data->sizeimage[1]);
+
+		ret = vdec_if_get_param(ctx, GET_PARAM_DPB_SIZE, &dpbsize);
+		if (dpbsize == 0)
+			mtk_v4l2_vdec_err(ctx, "[%d] GET_PARAM_DPB_SIZE fail=%d", ctx->id, ret);
+
+		ctx->dpb_size = dpbsize;
+		ctx->state = MTK_STATE_HEADER;
+		mtk_v4l2_vdec_dbg(1, ctx, "[%d] dpbsize=%d", ctx->id, ctx->dpb_size);
+
+		mtk_vdec_queue_res_chg_event(ctx);
+		return;
+	}
+}
+
+static void vb2ops_vdec_stateful_buf_queue(struct vb2_buffer *vb)
+{
 	struct mtk_vcodec_dec_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vb2_v4l2;
-	struct mtk_q_data *dst_q_data;
 
 	mtk_v4l2_vdec_dbg(3, ctx, "[%d] (%d) id=%d, vb=%p", ctx->id,
 			  vb->vb2_queue->type, vb->index, vb);
@@ -464,17 +604,6 @@ static void vb2ops_vdec_stateful_buf_queue(struct vb2_buffer *vb)
 		buf = container_of(vb2_v4l2, struct mtk_video_dec_buf,
 				   m2m_buf.vb);
 		mutex_lock(&ctx->lock);
-		if (ctx->last_buf_pending && !buf->used) {
-			unsigned int i;
-
-			ctx->last_buf_pending = false;
-			mutex_unlock(&ctx->lock);
-			for (i = 0; i < vb->num_planes; i++)
-				vb2_set_plane_payload(vb, i, 0);
-			vb2_v4l2->flags |= V4L2_BUF_FLAG_LAST;
-			vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
-			return;
-		}
 		if (!buf->used) {
 			v4l2_m2m_buf_queue(ctx->m2m_ctx, vb2_v4l2);
 			buf->queued_in_vb2 = true;
@@ -494,75 +623,7 @@ static void vb2ops_vdec_stateful_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
-	src_buf = v4l2_m2m_next_src_buf(ctx->m2m_ctx);
-	if (!src_buf) {
-		mtk_v4l2_vdec_err(ctx, "No src buffer");
-		return;
-	}
-
-	if (src_buf == &ctx->empty_flush_buf.vb) {
-		/* This shouldn't happen. Just in case. */
-		mtk_v4l2_vdec_err(ctx, "Invalid flush buffer.");
-		v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
-		return;
-	}
-
-	src_mem.va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
-	src_mem.dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
-	src_mem.size = (size_t)src_buf->vb2_buf.planes[0].bytesused;
-	mtk_v4l2_vdec_dbg(2, ctx, "[%d] buf id=%d va=%p dma=%pad size=%zx", ctx->id,
-			  src_buf->vb2_buf.index, src_mem.va, &src_mem.dma_addr, src_mem.size);
-
-	ret = vdec_if_decode(ctx, &src_mem, NULL, &res_chg);
-	if (ret || !res_chg) {
-		/*
-		 * fb == NULL means to parse SPS/PPS header or
-		 * resolution info in src_mem. Decode can fail
-		 * if there is no SPS header or picture info
-		 * in bs
-		 */
-
-		src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
-		if (ret == -EIO) {
-			mtk_v4l2_vdec_err(ctx, "[%d] Unrecoverable error in vdec_if_decode.",
-					  ctx->id);
-			ctx->state = MTK_STATE_ABORT;
-			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
-		} else {
-			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
-		}
-		mtk_v4l2_vdec_dbg(ret ? 0 : 1, ctx,
-				  "[%d] decode() src_buf=%d, size=%zu, fail=%d, res_chg=%d",
-				  ctx->id, src_buf->vb2_buf.index, src_mem.size, ret, res_chg);
-		return;
-	}
-
-	if (vdec_if_get_param(ctx, GET_PARAM_PIC_INFO, &ctx->picinfo)) {
-		mtk_v4l2_vdec_err(ctx, "[%d]Error!! Cannot get param : GET_PARAM_PICTURE_INFO ERR",
-				  ctx->id);
-		return;
-	}
-
-	ctx->last_decoded_picinfo = ctx->picinfo;
-	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
-	for (i = 0; i < dst_q_data->fmt->num_planes; i++) {
-		dst_q_data->sizeimage[i] = ctx->picinfo.fb_sz[i];
-		dst_q_data->bytesperline[i] = ctx->picinfo.buf_w;
-	}
-
-	mtk_v4l2_vdec_dbg(2, ctx, "[%d] init OK wxh=%dx%d pic wxh=%dx%d sz[0]=0x%x sz[1]=0x%x",
-			  ctx->id, ctx->picinfo.buf_w, ctx->picinfo.buf_h, ctx->picinfo.pic_w,
-			  ctx->picinfo.pic_h, dst_q_data->sizeimage[0], dst_q_data->sizeimage[1]);
-
-	ret = vdec_if_get_param(ctx, GET_PARAM_DPB_SIZE, &dpbsize);
-	if (dpbsize == 0)
-		mtk_v4l2_vdec_err(ctx, "[%d] GET_PARAM_DPB_SIZE fail=%d", ctx->id, ret);
-
-	ctx->dpb_size = dpbsize;
-	ctx->state = MTK_STATE_HEADER;
-	mtk_v4l2_vdec_dbg(1, ctx, "[%d] dpbsize=%d", ctx->id, ctx->dpb_size);
-
-	mtk_vdec_queue_res_chg_event(ctx);
+	mtk_vdec_stateful_find_header(ctx);
 }
 
 static int mtk_vdec_g_v_ctrl(struct v4l2_ctrl *ctrl)

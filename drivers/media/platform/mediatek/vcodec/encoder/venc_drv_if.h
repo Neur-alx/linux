@@ -105,6 +105,12 @@ struct venc_frame_info {
 };
 
 /*
+ * The encoder firmware interface rejects input plane addresses that are not
+ * aligned to this many bytes (see vpu_enc_encode()).
+ */
+#define MTK_VENC_PLANE_ADDR_ALIGN	16U
+
+/*
  * struct venc_frm_buf - frame buffer information used in venc_if_encode()
  * @fb_addr: plane frame buffer addresses
  */

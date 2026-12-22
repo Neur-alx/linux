@@ -29,6 +29,8 @@
  * @num_output_formats: number of entries in output_formats
  * @core_id: stand for h264 or vp8 encode index
  * @uses_34bit: whether the encoder uses 34-bit iova
+ * @h264_portrait: whether the H.264 encoder takes portrait frames up to the
+ *		   landscape limits turned by 90 degrees
  */
 struct mtk_vcodec_enc_pdata {
 	bool uses_ext;
@@ -40,6 +42,7 @@ struct mtk_vcodec_enc_pdata {
 	size_t num_output_formats;
 	u8 core_id;
 	bool uses_34bit;
+	bool h264_portrait;
 };
 
 /*
@@ -116,6 +119,10 @@ struct mtk_enc_params {
  * @encode_work: worker for the encoding
  * @empty_flush_buf: a fake size-0 capture buffer that indicates flush. Used for encoder.
  * @is_flushing: set to true if flushing is in progress.
+ * @has_stopped: set when a drain has completed: the encoder takes, but does
+ *		 not encode, new OUTPUT buffers until it is restarted.
+ * @bs_vb: the CAPTURE buffer the bitstream is written into, while
+ *	   venc_if_encode() runs; see mtk_venc_bs_begin_cpu_access()
  *
  * @colorspace: enum v4l2_colorspace; supplemental to pixelformat
  * @ycbcr_enc: enum v4l2_ycbcr_encoding, Y'CbCr encoding
@@ -150,6 +157,8 @@ struct mtk_vcodec_enc_ctx {
 	struct work_struct encode_work;
 	struct v4l2_m2m_buffer empty_flush_buf;
 	bool is_flushing;
+	bool has_stopped;
+	struct vb2_buffer *bs_vb;
 
 	enum v4l2_colorspace colorspace;
 	enum v4l2_ycbcr_encoding ycbcr_enc;

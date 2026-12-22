@@ -29,6 +29,8 @@
 
 #define INIT_TIMEOUT_MS		2000U
 #define IPI_TIMEOUT_MS		2000U
+/* how long a timed-out message may still keep the firmware busy */
+#define IPI_DRAIN_MS		6000U
 #define VPU_IDLE_TIMEOUT_MS	1000U
 #define VPU_FW_VER_LEN		16
 
@@ -67,10 +69,12 @@
 #define VPU_RA_REG		0x0068
 #define VPU_WDT_REG		0x0084
 
-#define SPM_POWERON_CONFIG_SET	0x0000
-#define SPM_REGWR_CFG_KEY	(0x0b16U << 16)
-#define SPM_REGWR_EN		BIT(0)
+/*
+ * SCPSYS (SPM) register that powers the TCM SRAM: one power-down bit per
+ * 32 KB bank of the 128 KB that PTCM and DTCM use.
+ */
 #define SPM_MD32_SRAM_CON	0x02c8
+#define MD32_SRAM_PDN		GENMASK(3, 0)
 
 /* vpu inter-processor communication interrupt */
 #define VPU_IPC_INT		BIT(8)
@@ -125,15 +129,18 @@ struct vpu_wdt_handler {
 	void *priv;
 };
 
+/* any number of clients per reset id: both MT8173 encoders use VPU_RST_ENC */
+#define VPU_WDT_MAX_HANDLERS	8
+
 /**
  * struct vpu_wdt - VPU watchdog workqueue
  *
- * @handler:	VPU watchdog reset handler
+ * @handler:	VPU watchdog reset handlers, under vpu_mutex
  * @ws:		workstruct for VPU watchdog
  * @wq:		workqueue for VPU watchdog
  */
 struct vpu_wdt {
-	struct vpu_wdt_handler handler[VPU_RST_MAX];
+	struct vpu_wdt_handler handler[VPU_WDT_MAX_HANDLERS];
 	struct work_struct ws;
 	struct workqueue_struct *wq;
 };
@@ -185,6 +192,26 @@ struct share_obj {
 };
 
 /**
+ * enum vpu_ipi_state - state of the message on one IPI id
+ *
+ * The firmware answers every message with exactly one reply on the same IPI
+ * id, in order, and a client has at most one message in flight per id. A
+ * reply carries no sequence number, so a reply that comes after its sender
+ * gave up must be recognised by the state of the id alone.
+ *
+ * @VPU_IPI_IDLE:	no message in flight, no reply expected
+ * @VPU_IPI_WAITING:	a message was sent and its sender waits for the reply
+ * @VPU_IPI_ACKED:	the reply came and was handed to the client
+ * @VPU_IPI_OWED:	the sender timed out, the reply is still to come
+ */
+enum vpu_ipi_state {
+	VPU_IPI_IDLE,
+	VPU_IPI_WAITING,
+	VPU_IPI_ACKED,
+	VPU_IPI_OWED,
+};
+
+/**
  * struct mtk_vpu - vpu driver data
  * @extmem:		VPU extended memory information
  * @reg:		VPU TCM and configuration registers
@@ -206,11 +233,13 @@ struct share_obj {
  * @wdt_refcnt:		WDT reference count to make sure the watchdog can be
  *			disabled if no other client is using VPU service
  * @ack_wq:		The wait queue for each codec and mdp. When sleeping
- *			processes wake up, they will check the condition
- *			"ipi_id_ack" to run the corresponding action or
+ *			processes wake up, they will check the state of
+ *			their IPI to run the corresponding action or
  *			go back to sleep.
- * @ipi_id_ack:		The ACKs for registered IPI function sending
- *			interrupt to VPU
+ * @ipi_lock:		protects @ipi_state, and serialises the IPI handlers
+ *			of the clients against the timeout of their sender
+ * @ipi_state:		for each IPI id, whether a message is in flight and
+ *			whether its reply is still to come
  *
  */
 struct mtk_vpu {
@@ -228,7 +257,8 @@ struct mtk_vpu {
 	struct mutex vpu_mutex; /* for protecting vpu data data structure */
 	u32 wdt_refcnt;
 	wait_queue_head_t ack_wq;
-	bool ipi_id_ack[IPI_VPU_MAX];
+	spinlock_t ipi_lock; /* for ipi_state and the client IPI handlers */
+	enum vpu_ipi_state ipi_state[IPI_VPU_MAX];
 };
 
 static inline void vpu_cfg_writel(struct mtk_vpu *vpu, u32 val, u32 offset)
@@ -317,13 +347,57 @@ int vpu_ipi_register(struct platform_device *pdev,
 }
 EXPORT_SYMBOL_GPL(vpu_ipi_register);
 
+static enum vpu_ipi_state vpu_ipi_get_state(struct mtk_vpu *vpu,
+					    enum ipi_id id)
+{
+	return READ_ONCE(vpu->ipi_state[id]);
+}
+
+/* After a reset or a new boot of the VPU, no reply is due on any IPI. */
+static void vpu_ipi_forget(struct mtk_vpu *vpu)
+{
+	unsigned long flags;
+	int id;
+
+	spin_lock_irqsave(&vpu->ipi_lock, flags);
+	for (id = 0; id < IPI_VPU_MAX; id++)
+		vpu->ipi_state[id] = VPU_IPI_IDLE;
+	spin_unlock_irqrestore(&vpu->ipi_lock, flags);
+	wake_up(&vpu->ack_wq);
+}
+
+/* Stop the firmware, as the watchdog does, and tell the clients. */
+static void vpu_reset(struct mtk_vpu *vpu)
+{
+	queue_work(vpu->wdt.wq, &vpu->wdt.ws);
+	flush_work(&vpu->wdt.ws);
+}
+
+/*
+ * The firmware may still be working on a message whose reply timed out, with
+ * hardware and buffers that the sender releases once vpu_ipi_send() returns.
+ * Keep the VPU clocked until the late reply has come. If it does not come,
+ * reset the VPU, which ends whatever the firmware was doing.
+ */
+static void vpu_ipi_drain(struct mtk_vpu *vpu, enum ipi_id id)
+{
+	if (wait_event_timeout(vpu->ack_wq,
+			       vpu_ipi_get_state(vpu, id) != VPU_IPI_OWED,
+			       msecs_to_jiffies(IPI_DRAIN_MS)))
+		return;
+
+	dev_err(vpu->dev, "vpu ipi %d: no late reply, resetting the VPU\n", id);
+	vpu_reset(vpu);
+}
+
 int vpu_ipi_send(struct platform_device *pdev,
 		 enum ipi_id id, void *buf,
 		 unsigned int len)
 {
 	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
 	struct share_obj __iomem *send_obj = vpu->send_buf;
-	unsigned long timeout;
+	unsigned long timeout, flags;
+	bool owed = false;
 	int ret = 0;
 
 	if (id <= IPI_VPU_INIT || id >= IPI_VPU_MAX ||
@@ -343,7 +417,29 @@ int vpu_ipi_send(struct platform_device *pdev,
 		goto clock_disable;
 	}
 
+	/*
+	 * The reply to an earlier message that timed out may still come, while
+	 * its sender drains it. Wait for it, so that it cannot be taken for the
+	 * reply to this message.
+	 */
+	if (!wait_event_timeout(vpu->ack_wq,
+				vpu_ipi_get_state(vpu, id) != VPU_IPI_OWED,
+				msecs_to_jiffies(IPI_TIMEOUT_MS + IPI_DRAIN_MS))) {
+		dev_err(vpu->dev,
+			"vpu ipi %d: an earlier message is still unanswered\n",
+			id);
+		ret = -EBUSY;
+		goto clock_disable;
+	}
+
 	mutex_lock(&vpu->vpu_mutex);
+
+	/* a watchdog reset may have stopped the VPU while this waited */
+	if (!vpu_running(vpu)) {
+		dev_err(vpu->dev, "%s: VPU was reset while waiting\n", __func__);
+		ret = -EINVAL;
+		goto mut_unlock;
+	}
 
 	 /* Wait until VPU receives the last command */
 	timeout = jiffies + msecs_to_jiffies(IPI_TIMEOUT_MS);
@@ -360,7 +456,10 @@ int vpu_ipi_send(struct platform_device *pdev,
 	writel(len, &send_obj->len);
 	writel(id, &send_obj->id);
 
-	vpu->ipi_id_ack[id] = false;
+	spin_lock_irqsave(&vpu->ipi_lock, flags);
+	vpu->ipi_state[id] = VPU_IPI_WAITING;
+	spin_unlock_irqrestore(&vpu->ipi_lock, flags);
+
 	/* send the command to VPU */
 	vpu_cfg_writel(vpu, 0x1, HOST_TO_VPU);
 
@@ -368,12 +467,36 @@ int vpu_ipi_send(struct platform_device *pdev,
 
 	/* wait for VPU's ACK */
 	timeout = msecs_to_jiffies(IPI_TIMEOUT_MS);
-	ret = wait_event_timeout(vpu->ack_wq, vpu->ipi_id_ack[id], timeout);
-	vpu->ipi_id_ack[id] = false;
-	if (ret == 0) {
-		dev_err(vpu->dev, "vpu ipi %d ack time out !\n", id);
+	wait_event_timeout(vpu->ack_wq,
+			   vpu_ipi_get_state(vpu, id) != VPU_IPI_WAITING,
+			   timeout);
+
+	/*
+	 * Decide under the lock, so that a reply racing with the timeout is
+	 * either handed to the client before the sender returns, or dropped.
+	 */
+	spin_lock_irqsave(&vpu->ipi_lock, flags);
+	switch (vpu->ipi_state[id]) {
+	case VPU_IPI_ACKED:
+		vpu->ipi_state[id] = VPU_IPI_IDLE;
+		break;
+	case VPU_IPI_WAITING:
+		vpu->ipi_state[id] = VPU_IPI_OWED;
+		owed = true;
 		ret = -EIO;
+		break;
+	default:
+		/* the VPU was reset meanwhile: no reply will come */
+		ret = -EIO;
+		break;
+	}
+	spin_unlock_irqrestore(&vpu->ipi_lock, flags);
+
+	if (ret) {
+		dev_err(vpu->dev, "vpu ipi %d ack time out !\n", id);
 		vpu_dump_status(vpu);
+		if (owed)
+			vpu_ipi_drain(vpu, id);
 		goto clock_disable;
 	}
 	vpu_clock_disable(vpu);
@@ -407,13 +530,17 @@ static void vpu_wdt_reset_func(struct work_struct *ws)
 	vpu->fw_loaded = false;
 	mutex_unlock(&vpu->vpu_mutex);
 	vpu_clock_disable(vpu);
+	vpu_ipi_forget(vpu);
 
-	for (index = 0; index < VPU_RST_MAX; index++) {
+	/* under the mutex, so that a handler being unregistered is not running */
+	mutex_lock(&vpu->vpu_mutex);
+	for (index = 0; index < VPU_WDT_MAX_HANDLERS; index++) {
 		if (handler[index].reset_func) {
 			handler[index].reset_func(handler[index].priv);
 			dev_dbg(vpu->dev, "wdt handler func %d\n", index);
 		}
 	}
+	mutex_unlock(&vpu->vpu_mutex);
 }
 
 int vpu_wdt_reg_handler(struct platform_device *pdev,
@@ -422,6 +549,7 @@ int vpu_wdt_reg_handler(struct platform_device *pdev,
 {
 	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
 	struct vpu_wdt_handler *handler;
+	int i, ret = 0;
 
 	if (!vpu) {
 		dev_err(&pdev->dev, "vpu device in not ready\n");
@@ -430,19 +558,48 @@ int vpu_wdt_reg_handler(struct platform_device *pdev,
 
 	handler = vpu->wdt.handler;
 
-	if (id < VPU_RST_MAX && wdt_reset) {
-		dev_dbg(vpu->dev, "wdt register id %d\n", id);
-		mutex_lock(&vpu->vpu_mutex);
-		handler[id].reset_func = wdt_reset;
-		handler[id].priv = priv;
-		mutex_unlock(&vpu->vpu_mutex);
-		return 0;
+	if (id >= VPU_RST_MAX || !wdt_reset) {
+		dev_err(vpu->dev, "register vpu wdt handler failed\n");
+		return -EINVAL;
 	}
 
-	dev_err(vpu->dev, "register vpu wdt handler failed\n");
-	return -EINVAL;
+	dev_dbg(vpu->dev, "wdt register id %d\n", id);
+	mutex_lock(&vpu->vpu_mutex);
+	for (i = 0; i < VPU_WDT_MAX_HANDLERS; i++)
+		if (handler[i].reset_func == wdt_reset && handler[i].priv == priv)
+			goto out;
+	for (i = 0; i < VPU_WDT_MAX_HANDLERS; i++)
+		if (!handler[i].reset_func) {
+			handler[i].reset_func = wdt_reset;
+			handler[i].priv = priv;
+			goto out;
+		}
+	ret = -ENOSPC;
+	dev_err(vpu->dev, "no room for another wdt handler\n");
+out:
+	mutex_unlock(&vpu->vpu_mutex);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(vpu_wdt_reg_handler);
+
+void vpu_wdt_unreg_handler(struct platform_device *pdev, void *priv)
+{
+	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
+	int i;
+
+	if (!vpu)
+		return;
+
+	mutex_lock(&vpu->vpu_mutex);
+	for (i = 0; i < VPU_WDT_MAX_HANDLERS; i++)
+		if (vpu->wdt.handler[i].reset_func &&
+		    vpu->wdt.handler[i].priv == priv) {
+			vpu->wdt.handler[i].reset_func = NULL;
+			vpu->wdt.handler[i].priv = NULL;
+		}
+	mutex_unlock(&vpu->vpu_mutex);
+}
+EXPORT_SYMBOL_GPL(vpu_wdt_unreg_handler);
 
 unsigned int vpu_get_vdec_hw_capa(struct platform_device *pdev)
 {
@@ -466,7 +623,7 @@ void *vpu_mapping_dm_addr(struct platform_device *pdev,
 	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
 
 	if (!dtcm_dmem_addr ||
-	    (dtcm_dmem_addr > (VPU_DTCM_SIZE + VPU_EXT_D_SIZE))) {
+	    (dtcm_dmem_addr >= (VPU_DTCM_SIZE + VPU_EXT_D_SIZE))) {
 		dev_err(vpu->dev, "invalid virtual data memory address\n");
 		return ERR_PTR(-EINVAL);
 	}
@@ -598,6 +755,12 @@ int vpu_load_firmware(struct platform_device *pdev)
 
 	mutex_lock(&vpu->vpu_mutex);
 
+	/* another client may have loaded it while the mutex was dropped */
+	if (vpu->fw_loaded) {
+		ret = 0;
+		goto OUT_LOAD_FW;
+	}
+
 	run->signaled = false;
 	dev_dbg(vpu->dev, "firmware request\n");
 	/* Downloading program firmware to device*/
@@ -614,23 +777,31 @@ int vpu_load_firmware(struct platform_device *pdev)
 		goto OUT_LOAD_FW;
 	}
 
-	vpu->fw_loaded = true;
-	/* boot up vpu */
+	/*
+	 * boot up vpu: a message sent to a firmware that then hung or was
+	 * reset may still be flagged, and is not for the new one
+	 */
+	vpu_ipi_forget(vpu);
+	vpu_cfg_writel(vpu, 0x0, HOST_TO_VPU);
 	vpu_cfg_writel(vpu, 0x1, VPU_RESET);
 
 	ret = wait_event_interruptible_timeout(run->wq,
 					       run->signaled,
 					       msecs_to_jiffies(INIT_TIMEOUT_MS)
 					       );
-	if (ret == 0) {
-		ret = -ETIME;
-		dev_err(dev, "wait vpu initialization timeout!\n");
-		goto OUT_LOAD_FW;
-	} else if (-ERESTARTSYS == ret) {
-		dev_err(dev, "wait vpu interrupted by a signal!\n");
+	if (ret <= 0) {
+		/* stop it, so that the next open tries again */
+		vpu_cfg_writel(vpu, 0x0, VPU_RESET);
+		if (ret == 0) {
+			ret = -ETIME;
+			dev_err(dev, "wait vpu initialization timeout!\n");
+		} else {
+			dev_err(dev, "wait vpu interrupted by a signal!\n");
+		}
 		goto OUT_LOAD_FW;
 	}
 
+	vpu->fw_loaded = true;
 	ret = 0;
 	dev_info(dev, "vpu is ready. Fw version %s\n", run->fw_ver);
 
@@ -752,19 +923,55 @@ static void vpu_ipi_handler(struct mtk_vpu *vpu)
 	struct share_obj __iomem *rcv_obj = vpu->recv_buf;
 	struct vpu_ipi_desc *ipi_desc = vpu->ipi_desc;
 	unsigned char data[SHARE_BUF_SIZE];
-	s32 id = readl(&rcv_obj->id);
+	u32 id = readl(&rcv_obj->id);
+	enum vpu_ipi_state state;
 
 	memcpy_fromio(data, rcv_obj->share_buf, sizeof(data));
-	if (id < IPI_VPU_MAX && ipi_desc[id].handler) {
+	if (id >= IPI_VPU_MAX || !ipi_desc[id].handler) {
+		dev_err(vpu->dev, "No such ipi id = %d\n", id);
+		return;
+	}
+
+	/* The boot message is the one message that answers nothing. */
+	if (id == IPI_VPU_INIT) {
 		ipi_desc[id].handler(data, readl(&rcv_obj->len),
 				     ipi_desc[id].priv);
-		if (id > IPI_VPU_INIT) {
-			vpu->ipi_id_ack[id] = true;
-			wake_up(&vpu->ack_wq);
-		}
-	} else {
-		dev_err(vpu->dev, "No such ipi id = %d\n", id);
+		return;
 	}
+
+	/*
+	 * Only the reply to the message whose sender is still waiting goes to
+	 * the client. A late reply to a message that timed out describes a
+	 * request the client has given up on, possibly for an instance that
+	 * no longer exists: drop it. The client handler runs under ipi_lock,
+	 * so that the sender cannot time out and return while it runs.
+	 */
+	spin_lock(&vpu->ipi_lock);
+	state = vpu->ipi_state[id];
+	switch (state) {
+	case VPU_IPI_WAITING:
+		ipi_desc[id].handler(data, readl(&rcv_obj->len),
+				     ipi_desc[id].priv);
+		vpu->ipi_state[id] = VPU_IPI_ACKED;
+		break;
+	case VPU_IPI_OWED:
+		vpu->ipi_state[id] = VPU_IPI_IDLE;
+		break;
+	default:
+		break;
+	}
+	spin_unlock(&vpu->ipi_lock);
+
+	if (state == VPU_IPI_OWED)
+		dev_warn(vpu->dev,
+			 "vpu ipi %d: late reply to a timed-out message dropped\n",
+			 id);
+	else if (state != VPU_IPI_WAITING)
+		dev_warn_ratelimited(vpu->dev,
+				     "vpu ipi %d: reply without a message dropped\n",
+				     id);
+
+	wake_up(&vpu->ack_wq);
 }
 
 static int vpu_ipi_init(struct mtk_vpu *vpu)
@@ -815,11 +1022,47 @@ static irqreturn_t vpu_irq_handler(int irq, void *priv)
 #ifdef CONFIG_DEBUG_FS
 static struct dentry *vpu_debugfs;
 #endif
+/*
+ * Power the TCM SRAM. ChromeOS firmware leaves it on, other firmware leaves it
+ * powered down: then every write to the TCM is lost and the VPU boots from an
+ * SRAM full of zeros.
+ */
+static int vpu_sram_power_on(struct mtk_vpu *vpu)
+{
+	struct regmap *scpsys;
+	unsigned int val;
+	int ret;
+
+	scpsys = syscon_regmap_lookup_by_phandle_optional(vpu->dev->of_node,
+							  "mediatek,scpsys");
+	if (IS_ERR(scpsys))
+		return dev_err_probe(vpu->dev, PTR_ERR(scpsys),
+				     "cannot get the SCPSYS syscon\n");
+	if (!scpsys)
+		return 0;
+
+	ret = regmap_clear_bits(scpsys, SPM_MD32_SRAM_CON, MD32_SRAM_PDN);
+	if (ret)
+		return ret;
+
+	/* the SPM can lock its registers against the normal world */
+	ret = regmap_read(scpsys, SPM_MD32_SRAM_CON, &val);
+	if (ret)
+		return ret;
+	if (val & MD32_SRAM_PDN) {
+		dev_warn(vpu->dev,
+			 "TCM SRAM still powered down (0x%08x), SPM register writes locked?\n",
+			 val);
+		return -EIO;
+	}
+
+	return 0;
+}
+
 static int mtk_vpu_probe(struct platform_device *pdev)
 {
 	struct mtk_vpu *vpu;
 	struct device *dev;
-	struct regmap *spm;
 	int ret = 0;
 
 	dev_dbg(&pdev->dev, "initialization\n");
@@ -862,6 +1105,7 @@ static int mtk_vpu_probe(struct platform_device *pdev)
 	}
 	INIT_WORK(&vpu->wdt.ws, vpu_wdt_reset_func);
 	mutex_init(&vpu->vpu_mutex);
+	spin_lock_init(&vpu->ipi_lock);
 
 	ret = vpu_clock_enable(vpu);
 	if (ret) {
@@ -869,19 +1113,9 @@ static int mtk_vpu_probe(struct platform_device *pdev)
 		goto workqueue_destroy;
 	}
 
-	/*
-	 * Stock MT8176 bootloaders leave MD32/VPU TCM SRAM powered down
-	 * (SPM_MD32_SRAM_CON = 0xfff); clear bits [3:0] before TCM access.
-	 */
-	spm = syscon_regmap_lookup_by_compatible("mediatek,mt8173-scpsys");
-	if (!IS_ERR(spm)) {
-		regmap_write(spm, SPM_POWERON_CONFIG_SET,
-			     SPM_REGWR_CFG_KEY | SPM_REGWR_EN);
-		regmap_update_bits(spm, SPM_MD32_SRAM_CON, GENMASK(3, 0), 0);
-	} else {
-		dev_warn(dev, "scpsys regmap unavailable (%ld); assuming VPU SRAM is on\n",
-			 PTR_ERR(spm));
-	}
+	ret = vpu_sram_power_on(vpu);
+	if (ret)
+		goto disable_vpu_clk;
 
 	dev_dbg(dev, "vpu ipi init\n");
 	ret = vpu_ipi_init(vpu);

@@ -158,6 +158,7 @@ static int vcodec_vpu_send_msg(struct vdec_vpu_inst *vpu, void *msg, int len)
 
 	vpu->failure = 0;
 	vpu->signaled = 0;
+	vpu->fw_refused = false;
 
 	if (vpu->ctx->dev->vdec_pdata->hw_arch == MTK_VDEC_LAT_SINGLE_CORE) {
 		if (msgid == AP_IPIMSG_DEC_CORE ||
@@ -177,6 +178,7 @@ static int vcodec_vpu_send_msg(struct vdec_vpu_inst *vpu, void *msg, int len)
 		return err;
 	}
 
+	vpu->fw_refused = vpu->failure != 0;
 	return vpu->failure;
 }
 
