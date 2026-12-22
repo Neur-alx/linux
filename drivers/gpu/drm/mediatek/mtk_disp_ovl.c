@@ -512,7 +512,7 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	con = mtk_ovl_fmt_convert(ovl, state);
 	if (state->base.fb) {
-		con |= state->base.alpha & OVL_CON_ALPHA;
+		con |= (state->base.alpha >> 8) & OVL_CON_ALPHA;
 
 		/*
 		 * For SoCs supporting premultiplied blending, always enable alpha blending.
