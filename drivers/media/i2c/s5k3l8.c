@@ -761,6 +761,7 @@ struct s5k3l8 {
 	bool reset_before_mclk;
 	/* Firmware patch and init table written since the last power-on */
 	bool initialized;
+	bool powered;
 };
 
 static int s5k3l8_set_test_pattern(struct s5k3l8 *s5k3l8,
@@ -1308,6 +1309,9 @@ static int s5k3l8_power_on(struct device *dev)
 	struct s5k3l8 *s5k3l8 = to_s5k3l8(sd);
 	int i, ret;
 
+	if (s5k3l8->powered)
+		return 0;
+
 	s5k3l8->initialized = false;
 
 	/*
@@ -1349,6 +1353,8 @@ static int s5k3l8_power_on(struct device *dev)
 	/* Stock: 1 ms after MCLK, then 10 ms before the first access */
 	fsleep(11000);
 
+	s5k3l8->powered = true;
+
 	return 0;
 
 assert_reset:
@@ -1367,6 +1373,9 @@ static int s5k3l8_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct s5k3l8 *s5k3l8 = to_s5k3l8(sd);
 	int i;
+
+	if (!s5k3l8->powered)
+		return 0;
 
 	/* Stock power list backwards, each step followed by the delay before it */
 	if (s5k3l8->reset_before_mclk) {
@@ -1390,6 +1399,7 @@ static int s5k3l8_power_off(struct device *dev)
 		clk_unprepare(s5k3l8->mclk);
 
 	s5k3l8->initialized = false;
+	s5k3l8->powered = false;
 
 	return 0;
 }

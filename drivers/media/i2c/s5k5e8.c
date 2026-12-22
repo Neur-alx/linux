@@ -156,6 +156,7 @@ struct s5k5e8 {
 	const struct s5k5e8_mode *mode;
 	/* Init table written since the last power-on */
 	bool initialized;
+	bool powered;
 };
 
 /* Stock sensor_init, register meanings unknown */
@@ -928,6 +929,9 @@ static int s5k5e8_power_on(struct device *dev)
 	unsigned int i;
 	int ret;
 
+	if (s5k5e8->powered)
+		return 0;
+
 	s5k5e8->initialized = false;
 
 	ret = clk_prepare(s5k5e8->mclk);
@@ -958,6 +962,8 @@ static int s5k5e8_power_on(struct device *dev)
 	/* 1 ms after MCLK plus 10 ms for the supplies to settle, stock values */
 	usleep_range(11000, 12000);
 
+	s5k5e8->powered = true;
+
 	return 0;
 
 assert_gpios:
@@ -977,6 +983,9 @@ static int s5k5e8_power_off(struct device *dev)
 	struct s5k5e8 *s5k5e8 = to_s5k5e8(sd);
 	unsigned int i;
 
+	if (!s5k5e8->powered)
+		return 0;
+
 	clk_disable(s5k5e8->mclk);
 	usleep_range(1000, 1100);
 	gpiod_set_value_cansleep(s5k5e8->reset_gpio, 1);
@@ -991,6 +1000,7 @@ static int s5k5e8_power_off(struct device *dev)
 
 	clk_unprepare(s5k5e8->mclk);
 	s5k5e8->initialized = false;
+	s5k5e8->powered = false;
 
 	return 0;
 }
