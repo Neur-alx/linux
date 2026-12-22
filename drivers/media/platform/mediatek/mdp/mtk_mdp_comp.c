@@ -90,7 +90,6 @@ static void mtk_mdp_comp_get_dev(struct device *dev, struct device_node *node,
 	}
 
 	comp->dev = &pdev->dev;
-	pm_runtime_enable(comp->dev);
 }
 
 static void mtk_mdp_comp_put_dev(struct mtk_mdp_comp *comp)
@@ -98,7 +97,6 @@ static void mtk_mdp_comp_put_dev(struct mtk_mdp_comp *comp)
 	if (!comp->dev)
 		return;
 
-	pm_runtime_disable(comp->dev);
 	put_device(comp->dev);
 	comp->dev = NULL;
 }
