@@ -48,9 +48,9 @@
 #define TFA989X_CURRENTSENSE4		0x49
 
 #define TFA9890_REVISION		0x80
+#define TFA9891_REVISION		0x92
 #define TFA9895_REVISION		0x12
 #define TFA9897_REVISION		0x97
-#define TFA9891_REVISION		0x92
 
 struct tfa989x_rev {
 	unsigned int rev;
@@ -217,6 +217,31 @@ static const struct tfa989x_rev tfa9890_rev = {
 	.init	= tfa9890_init,
 };
 
+/*
+ * Register settings of tfa9891_specific() in the NXP driver ("generated code
+ * version 18.0"), less its write of 0x025d to SYS_CTRL: that value differs from
+ * the reset value 0x024d only in DCA (boost enable), which tfa989x_dsp_bypass()
+ * clears again, so the boost converter is never switched on here.
+ */
+static const struct reg_sequence tfa9891_reg_init[] = {
+	{ 0x10, 0x0018 },			/* POR=0x0024 */
+	{ 0x22, 0x0003 },			/* POR=0x0023 */
+	{ 0x25, 0x0001 },			/* POR=0x0000 */
+	{ TFA989X_CURRENTSENSE1, 0x0000 },	/* POR=0x4000 */
+	{ 0x55, 0x3ffb },			/* POR=0x7fff */
+};
+
+static int tfa9891_init(struct regmap *regmap)
+{
+	return regmap_multi_reg_write(regmap, tfa9891_reg_init,
+				      ARRAY_SIZE(tfa9891_reg_init));
+}
+
+static const struct tfa989x_rev tfa9891_rev = {
+	.rev	= TFA9891_REVISION,
+	.init	= tfa9891_init,
+};
+
 static const struct reg_sequence tfa9895_reg_init[] = {
 	/* some other registers must be set for optimal amplifier behaviour */
 	{ TFA989X_BAT_PROT, 0x13ab },
@@ -263,26 +288,6 @@ static int tfa9897_init(struct regmap *regmap)
 static const struct tfa989x_rev tfa9897_rev = {
 	.rev	= TFA9897_REVISION,
 	.init	= tfa9897_init,
-};
-
-static const struct reg_sequence tfa9891_reg_init[] = {
-	{ TFA989X_SYS_CTRL, 0x025d },
-	{ 0x10, 0x0018 },
-	{ 0x22, 0x0003 },
-	{ 0x25, 0x0001 },
-	{ TFA989X_CURRENTSENSE1, 0x0000 },
-	{ 0x55, 0x3ffb },
-};
-
-static int tfa9891_init(struct regmap *regmap)
-{
-	return regmap_multi_reg_write(regmap, tfa9891_reg_init,
-				      ARRAY_SIZE(tfa9891_reg_init));
-}
-
-static const struct tfa989x_rev tfa9891_rev = {
-	.rev	= TFA9891_REVISION,
-	.init	= tfa9891_init,
 };
 
 /*
