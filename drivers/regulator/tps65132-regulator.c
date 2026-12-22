@@ -45,12 +45,14 @@
 #define TPS65132_MAX_REGULATORS		2
 
 #define TPS65132_ACT_DIS_TIME_SLACK		1000
+#define TPS65132_WAKE_TRIES		40
 
 struct tps65132_reg_pdata {
 	struct gpio_desc *en_gpiod;
 	struct gpio_desc *act_dis_gpiod;
 	unsigned int act_dis_time_us;
 	int ena_gpio_state;
+	int vsel;
 };
 
 struct tps65132_regulator {
@@ -68,6 +70,31 @@ static int tps65132_regulator_enable(struct regulator_dev *rdev)
 	if (!IS_ERR(rpdata->en_gpiod)) {
 		gpiod_set_value_cansleep(rpdata->en_gpiod, 1);
 		rpdata->ena_gpio_state = 1;
+
+		/*
+		 * Shutdown resets registers to defaults (5.0 V); restore the
+		 * programmed selector once the chip wakes and ACKs on I2C.
+		 */
+		if (rpdata->vsel >= 0) {
+			int tries;
+
+			for (tries = 0; tries < TPS65132_WAKE_TRIES; tries++) {
+				ret = regulator_set_voltage_sel_regmap(rdev,
+								       rpdata->vsel);
+				if (!ret)
+					break;
+				usleep_range(500, 1000);
+			}
+			if (ret < 0) {
+				dev_err(tps->dev, "Failed to restore the voltage: %d\n",
+					ret);
+				gpiod_set_value_cansleep(rpdata->en_gpiod, 0);
+				rpdata->ena_gpio_state = 0;
+				return ret;
+			}
+			dev_dbg(tps->dev, "%s: voltage restored at try %d\n",
+				rdev->desc->name, tries + 1);
+		}
 	}
 
 	/* Hardware automatically enable discharge bit in enable */
@@ -117,6 +144,20 @@ static int tps65132_regulator_is_enabled(struct regulator_dev *rdev)
 	return 1;
 }
 
+static int tps65132_regulator_set_voltage_sel(struct regulator_dev *rdev,
+					      unsigned int sel)
+{
+	struct tps65132_regulator *tps = rdev_get_drvdata(rdev);
+	struct tps65132_reg_pdata *rpdata = &tps->reg_pdata[rdev_get_id(rdev)];
+	int ret;
+
+	ret = regulator_set_voltage_sel_regmap(rdev, sel);
+	if (!ret)
+		rpdata->vsel = sel;
+
+	return ret;
+}
+
 static const struct regulator_ops tps65132_regulator_ops = {
 	.enable = tps65132_regulator_enable,
 	.disable = tps65132_regulator_disable,
@@ -124,7 +165,7 @@ static const struct regulator_ops tps65132_regulator_ops = {
 	.list_voltage = regulator_list_voltage_linear,
 	.map_voltage = regulator_map_voltage_linear,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
-	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+	.set_voltage_sel = tps65132_regulator_set_voltage_sel,
 	.set_active_discharge = regulator_set_active_discharge_regmap,
 };
 
@@ -245,6 +286,13 @@ static int tps65132_probe(struct i2c_client *client)
 	tps->dev = dev;
 
 	for (id = 0; id < TPS65132_MAX_REGULATORS; ++id) {
+		unsigned int sel;
+
+		/* what the chip was left at, until a voltage is asked for */
+		tps->reg_pdata[id].vsel = -1;
+		if (!regmap_read(rmap, tps_regs_desc[id].vsel_reg, &sel))
+			tps->reg_pdata[id].vsel = sel & tps_regs_desc[id].vsel_mask;
+
 		config.regmap = rmap;
 		config.dev = dev;
 		config.driver_data = tps;

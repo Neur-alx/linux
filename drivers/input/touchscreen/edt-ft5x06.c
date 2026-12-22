@@ -14,6 +14,7 @@
  *    http://www.glyn.com/Products/Displays
  */
 
+#include <drm/drm_panel.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -25,6 +26,7 @@
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/property.h>
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
@@ -158,6 +160,11 @@ struct edt_ft5x06_ts_data {
 	u32 vkey_x[EDT_MAX_VKEYS];
 	u32 vkey_codes[EDT_MAX_VKEYS];
 	u32 slot_vkey[EDT_MAX_SLOTS];
+
+	struct drm_panel_follower panel_follower;
+	bool is_panel_follower;
+	bool suspended;
+	struct mutex suspend_lock;
 };
 
 struct edt_i2c_chip_data {
@@ -1221,6 +1228,8 @@ static void edt_ft5x06_disable_regulators(void *arg)
 	regulator_disable(data->iovcc);
 }
 
+static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs;
+
 static int edt_ft5x06_ts_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
@@ -1432,9 +1441,21 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		return error;
 	}
 
+	mutex_init(&tsdata->suspend_lock);
+
 	error = input_register_device(input);
 	if (error)
 		return error;
+
+	if (drm_is_panel_follower(&client->dev)) {
+		tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
+		error = drm_panel_add_follower(&client->dev,
+					       &tsdata->panel_follower);
+		if (error)
+			return dev_err_probe(&client->dev, error,
+					     "Failed to register panel follower\n");
+		tsdata->is_panel_follower = true;
+	}
 
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
 
@@ -1451,21 +1472,27 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
 {
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 
+	if (tsdata->is_panel_follower)
+		drm_panel_remove_follower(&tsdata->panel_follower);
+
 	edt_ft5x06_ts_teardown_debugfs(tsdata);
 }
 
-static int edt_ft5x06_ts_suspend(struct device *dev)
+static int edt_ft5x06_do_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
 	int ret;
 
-	if (device_may_wakeup(dev))
-		return 0;
-
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
+
+	mutex_lock(&tsdata->suspend_lock);
+	if (tsdata->suspended) {
+		mutex_unlock(&tsdata->suspend_lock);
+		return 0;
+	}
 
 	if (tsdata->num_vkeys)
 		edt_ft5x06_release_vkeys(tsdata);
@@ -1476,8 +1503,11 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Failed to set hibernate mode\n");
 
-	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE)
+	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE) {
+		tsdata->suspended = true;
+		mutex_unlock(&tsdata->suspend_lock);
 		return 0;
+	}
 
 	/*
 	 * Power-off according the datasheet. Cut the power may leaf the irq
@@ -1497,20 +1527,33 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Failed to disable iovcc\n");
 
+	tsdata->suspended = true;
+	mutex_unlock(&tsdata->suspend_lock);
 	return 0;
 }
 
-static int edt_ft5x06_ts_resume(struct device *dev)
+static int edt_ft5x06_ts_suspend(struct device *dev)
+{
+	if (device_may_wakeup(dev))
+		return 0;
+
+	return edt_ft5x06_do_suspend(dev);
+}
+
+static int edt_ft5x06_do_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	int ret = 0;
 
-	if (device_may_wakeup(dev))
-		return 0;
-
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
+
+	mutex_lock(&tsdata->suspend_lock);
+	if (!tsdata->suspended) {
+		mutex_unlock(&tsdata->suspend_lock);
+		return 0;
+	}
 
 	if (tsdata->suspend_mode == EDT_PMODE_POWEROFF) {
 		struct gpio_desc *reset_gpio = tsdata->reset_gpio;
@@ -1529,6 +1572,7 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		ret = regulator_enable(tsdata->iovcc);
 		if (ret) {
 			dev_err(dev, "Failed to enable iovcc\n");
+			mutex_unlock(&tsdata->suspend_lock);
 			return ret;
 		}
 
@@ -1539,6 +1583,7 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		if (ret) {
 			dev_err(dev, "Failed to enable vcc\n");
 			regulator_disable(tsdata->iovcc);
+			mutex_unlock(&tsdata->suspend_lock);
 			return ret;
 		}
 
@@ -1559,8 +1604,45 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		gpiod_set_value_cansleep(wake_gpio, 1);
 	}
 
+	tsdata->suspended = false;
+	mutex_unlock(&tsdata->suspend_lock);
 	return ret;
 }
+
+static int edt_ft5x06_ts_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+
+	if (device_may_wakeup(dev))
+		return 0;
+
+	if (tsdata->is_panel_follower)
+		return 0;
+
+	return edt_ft5x06_do_resume(dev);
+}
+
+static int edt_ft5x06_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+
+	return edt_ft5x06_do_resume(&tsdata->client->dev);
+}
+
+static int edt_ft5x06_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+
+	return edt_ft5x06_do_suspend(&tsdata->client->dev);
+}
+
+static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
+	.panel_prepared = edt_ft5x06_panel_prepared,
+	.panel_unpreparing = edt_ft5x06_panel_unpreparing,
+};
 
 static DEFINE_SIMPLE_DEV_PM_OPS(edt_ft5x06_ts_pm_ops,
 				edt_ft5x06_ts_suspend, edt_ft5x06_ts_resume);

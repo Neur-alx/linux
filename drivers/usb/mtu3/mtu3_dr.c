@@ -238,24 +238,39 @@ void ssusb_mode_switch(struct ssusb_mtk *ssusb, int to_host)
 void ssusb_set_force_mode(struct ssusb_mtk *ssusb,
 			  enum mtu3_dr_force_mode mode)
 {
+	enum phy_mode phy_mode;
 	u32 value;
+	int i;
 
 	value = mtu3_readl(ssusb->ippc_base, SSUSB_U2_CTRL(0));
 	switch (mode) {
 	case MTU3_DR_FORCE_DEVICE:
 		value |= SSUSB_U2_PORT_FORCE_IDDIG | SSUSB_U2_PORT_RG_IDDIG;
+		phy_mode = PHY_MODE_USB_DEVICE;
 		break;
 	case MTU3_DR_FORCE_HOST:
 		value |= SSUSB_U2_PORT_FORCE_IDDIG;
 		value &= ~SSUSB_U2_PORT_RG_IDDIG;
+		phy_mode = PHY_MODE_USB_HOST;
 		break;
 	case MTU3_DR_FORCE_NONE:
 		value &= ~(SSUSB_U2_PORT_FORCE_IDDIG | SSUSB_U2_PORT_RG_IDDIG);
+		phy_mode = PHY_MODE_USB_OTG;
 		break;
 	default:
 		return;
 	}
 	mtu3_writel(ssusb->ippc_base, SSUSB_U2_CTRL(0), value);
+
+	/*
+	 * Older versions of the IP (the MT8173's: SSUSB_U2_CTRL ends at bit 9 there)
+	 * have no IDDIG force bits in this register: the port's OTG state machine
+	 * takes ID from the PHY, and with ID high the host port never reports a
+	 * connect. The T-PHY has the force bits (U2PHYDTM1) behind phy_set_mode(), and
+	 * the vendor driver sets them whenever it switches the port.
+	 */
+	for (i = 0; i < ssusb->num_phys; i++)
+		phy_set_mode(ssusb->phys[i], phy_mode);
 }
 
 static int ssusb_role_sw_set(struct usb_role_switch *sw, enum usb_role role)

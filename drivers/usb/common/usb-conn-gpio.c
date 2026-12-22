@@ -148,7 +148,15 @@ static int usb_charger_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = info->last_role == USB_ROLE_DEVICE;
+		/*
+		 * With an ID line and no VBUS line, "device" only means "not
+		 * host": nothing here knows whether VBUS is there. Do not
+		 * report a USB supply as online on that. User space that sums
+		 * up the USB supplies (Android's health service does) would
+		 * see the board on external power for good.
+		 */
+		val->intval = info->vbus_gpiod &&
+			      info->last_role == USB_ROLE_DEVICE;
 		break;
 	default:
 		return -EINVAL;

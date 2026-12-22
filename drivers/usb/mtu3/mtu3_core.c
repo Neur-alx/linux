@@ -1031,6 +1031,47 @@ bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 	return false;
 }
 
+/*
+ * Disable the port for system sleep so its MAC is reset and cannot remain
+ * stuck in a high-speed handshake across suspend; restart from scratch on wake.
+ */
+static void mtu3_dev_sleep(struct mtu3 *mtu)
+{
+	unsigned long flags;
+	bool connected;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	mtu3_intr_disable(mtu);
+	if (mtu->softconnect)
+		mtu3_dev_on_off(mtu, 0);
+	mtu3_device_disable(mtu);
+
+	connected = mtu->connected;
+	mtu->connected = 0;
+	mtu->g.speed = USB_SPEED_UNKNOWN;
+	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+	mtu3_gadget_disconnect(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	/* the reference mtu3_link_isr() took when the link came up */
+	if (connected)
+		pm_runtime_put(mtu->dev);
+}
+
+static void mtu3_dev_wake(struct mtu3 *mtu)
+{
+	unsigned long flags;
+
+	/* the clocks of a port taken out of reset need their time: not under the lock */
+	if (mtu3_device_enable(mtu))
+		dev_warn(mtu->dev, "clocks not stable after the sleep\n");
+
+	/* a disabled port loses its USB2 CSRs: all of what mtu3_start() does */
+	spin_lock_irqsave(&mtu->lock, flags);
+	mtu3_start(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+}
+
 int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
@@ -1042,11 +1083,10 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 	if (mtu->connected && PMSG_IS_AUTO(msg))
 		return -EBUSY;
 
-	/* Perform soft disconnect for system suspend */
-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
-		mtu3_dev_on_off(mtu, 0);
-
-	mtu3_dev_suspend(mtu);
+	if (PMSG_IS_AUTO(msg))
+		mtu3_dev_suspend(mtu);
+	else if (mtu->is_active)
+		mtu3_dev_sleep(mtu);
 	synchronize_irq(mtu->irq);
 
 	return 0;
@@ -1059,11 +1099,10 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 	if (!mtu->gadget_driver)
 		return 0;
 
-	mtu3_dev_resume(mtu);
-
-	/* Restore soft connect for system resume */
-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
-		mtu3_dev_on_off(mtu, 1);
+	if (PMSG_IS_AUTO(msg))
+		mtu3_dev_resume(mtu);
+	else if (mtu->is_active)
+		mtu3_dev_wake(mtu);
 
 	return 0;
 }

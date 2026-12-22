@@ -75,6 +75,14 @@ static int nt35523_power_on(struct nt35523 *ctx)
 	}
 	msleep(26);
 
+	/* Send a NOP so both links are in LP-11 before releasing reset. */
+	ret = mipi_dsi_dcs_nop(ctx->dsi);
+	if (ret < 0) {
+		dev_err(dev, "NOP before reset: %d\n", ret);
+		goto err_vsn;
+	}
+	usleep_range(1000, 2000);
+
 	nt35523_reset(ctx, 0);
 	msleep(12);
 	nt35523_reset(ctx, 1);
@@ -84,6 +92,8 @@ static int nt35523_power_on(struct nt35523 *ctx)
 
 	return 0;
 
+err_vsn:
+	regulator_disable(ctx->vsn);
 err_vsp:
 	regulator_disable(ctx->vsp);
 err_vddio:
@@ -169,9 +179,9 @@ static const struct drm_display_mode nt35523_mode = {
 	.hsync_end = 1536 + 424 + 10,
 	.htotal = 1536 + 424 + 10 + 140,
 	.vdisplay = 2048,
-	.vsync_start = 2048 + 14,
-	.vsync_end = 2048 + 14 + 2,
-	.vtotal = 2048 + 14 + 2 + 8,
+	.vsync_start = 2048 + 23,
+	.vsync_end = 2048 + 23 + 2,
+	.vtotal = 2048 + 23 + 2 + 8,
 	.width_mm = 120,
 	.height_mm = 160,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
@@ -179,6 +189,9 @@ static const struct drm_display_mode nt35523_mode = {
 
 static int nt35523_get_modes(struct drm_panel *panel, struct drm_connector *connector)
 {
+	/* RGB888 on the links: lets the host dither its wider pipeline down to 8 bits */
+	connector->display_info.bpc = 8;
+
 	return drm_connector_helper_get_modes_fixed(connector, &nt35523_mode);
 }
 
@@ -254,7 +267,7 @@ static int nt35523_probe(struct mipi_dsi_device *dsi)
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
-			  MIPI_DSI_MODE_LPM;
+			  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
 	/* the host must have the lanes in LP-11 before reset is released */
 	ctx->panel.prepare_prev_first = true;

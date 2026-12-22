@@ -71,6 +71,9 @@
 #define MT6589_TOPRGU_SW_RST_NUM	12
 #define MT7988_TOPRGU_SW_RST_NUM	24
 
+#define CAPPU_MINIDUMP_BASE		0x444f0000
+#define CAPPU_MINIDUMP_DONE		0x81
+
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
 
@@ -81,6 +84,7 @@ struct mtk_wdt_dev {
 	struct reset_controller_dev rcdev;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
+	bool auto_start;
 	bool has_swsysrst_en;
 	const u8 *toprgu_sw_rst_tb;
 	int toprgu_sw_rst_num;
@@ -279,6 +283,8 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 	/* Enable reset in order to issue a system reset instead of an IRQ */
 	reg = readl(wdt_base + WDT_MODE);
 	reg &= ~WDT_MODE_IRQ_EN;
+	if (mtk_wdt->auto_start)
+		reg |= WDT_MODE_AUTO_START;
 	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
 
 	while (1) {
@@ -366,6 +372,8 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		reg &= ~WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
+	if (mtk_wdt->auto_start)
+		reg |= WDT_MODE_AUTO_START;
 	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
 	iowrite32(reg, wdt_base + WDT_MODE);
 	spin_unlock_irqrestore(&mtk_wdt->lock, flags);
@@ -384,6 +392,10 @@ static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 		mode, len);
 	mtk_wdt_ping(wdt_dev);
 	mtk_wdt_stop(wdt_dev);
+	if (mtk_wdt->auto_start)
+		iowrite32((readl(wdt_base + WDT_MODE) & ~WDT_MODE_EN) |
+			  WDT_MODE_AUTO_START | WDT_MODE_KEY,
+			  wdt_base + WDT_MODE);
 }
 
 static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
@@ -534,6 +546,23 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
+
+	if (of_machine_is_compatible("xiaomi,cappu")) {
+		u8 *dump;
+
+		mtk_wdt->auto_start = true;
+		/* Mark stock LK mini-dump record as already dumped to avoid WDT loop. */
+		dump = memremap(CAPPU_MINIDUMP_BASE, PAGE_SIZE, MEMREMAP_WB);
+		if (dump) {
+			dev_info(dev, "cappu: minirdump@%#x was 0x%02x, marking 0x%02x\n",
+				 CAPPU_MINIDUMP_BASE, dump[0], CAPPU_MINIDUMP_DONE);
+			dump[0] = CAPPU_MINIDUMP_DONE;
+			memunmap(dump);
+		} else {
+			dev_warn(dev, "cappu: failed to map minirdump@%#x\n",
+				 CAPPU_MINIDUMP_BASE);
+		}
+	}
 
 	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {

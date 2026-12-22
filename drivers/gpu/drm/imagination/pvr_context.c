@@ -435,42 +435,24 @@ pvr_context_destroy(struct pvr_file *pvr_file, u32 handle)
 	return 0;
 }
 
-#define PVR_CONTEXT_CLOSE_TIMEOUT_MS 500
+#define PVR_CONTEXT_CLOSE_WAIT_MS 1000
 
-static bool pvr_context_has_running_jobs(struct pvr_context *ctx)
+static long pvr_context_wait_idle(struct pvr_context *ctx, long timeout)
 {
-	/* A hard reset has stopped its jobs. */
 	if (atomic_read(&ctx->faulty))
-		return false;
+		return timeout;
 
 	switch (ctx->type) {
 	case DRM_PVR_CTX_TYPE_RENDER:
-		return atomic_read(&ctx->queues.geometry->in_flight_job_count) ||
-		       atomic_read(&ctx->queues.fragment->in_flight_job_count);
+		timeout = pvr_queue_wait_idle(ctx->queues.geometry, timeout);
+		return pvr_queue_wait_idle(ctx->queues.fragment, timeout);
 	case DRM_PVR_CTX_TYPE_COMPUTE:
-		return atomic_read(&ctx->queues.compute->in_flight_job_count);
+		return pvr_queue_wait_idle(ctx->queues.compute, timeout);
 	case DRM_PVR_CTX_TYPE_TRANSFER_FRAG:
-		return atomic_read(&ctx->queues.transfer->in_flight_job_count);
+		return pvr_queue_wait_idle(ctx->queues.transfer, timeout);
 	}
 
-	return false;
-}
-
-static bool pvr_file_has_running_jobs(struct pvr_file *pvr_file)
-{
-	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
-	struct pvr_context *ctx;
-	bool running = false;
-
-	spin_lock(&pvr_dev->ctx_list_lock);
-	list_for_each_entry(ctx, &pvr_file->contexts, file_link) {
-		running = pvr_context_has_running_jobs(ctx);
-		if (running)
-			break;
-	}
-	spin_unlock(&pvr_dev->ctx_list_lock);
-
-	return running;
+	return timeout;
 }
 
 /**
@@ -482,36 +464,33 @@ static bool pvr_file_has_running_jobs(struct pvr_file *pvr_file)
  */
 void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file)
 {
-	unsigned long timeout;
 	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
-	struct pvr_context *ctx;
+	LIST_HEAD(pending);
+	struct pvr_context *ctx, *tmp;
 	unsigned long handle;
+	long timeout;
 
 	xa_for_each(&pvr_file->ctx_handles, handle, ctx)
 		pvr_context_destroy(pvr_file, handle);
 
-	/* Contexts can share a VM, so wait for all of them before unmapping. */
-	timeout = jiffies + msecs_to_jiffies(PVR_CONTEXT_CLOSE_TIMEOUT_MS);
-	while (pvr_file_has_running_jobs(pvr_file) && time_before(jiffies, timeout))
-		fsleep(USEC_PER_MSEC);
-
 	spin_lock(&pvr_dev->ctx_list_lock);
-	ctx = list_first_entry(&pvr_file->contexts, struct pvr_context, file_link);
-
-	while (!list_entry_is_head(ctx, &pvr_file->contexts, file_link)) {
+	list_for_each_entry_safe(ctx, tmp, &pvr_file->contexts, file_link) {
 		list_del_init(&ctx->file_link);
-
-		if (pvr_context_get_if_referenced(ctx)) {
-			spin_unlock(&pvr_dev->ctx_list_lock);
-
-			pvr_vm_unmap_all(ctx->vm_ctx);
-
-			pvr_context_put(ctx);
-			spin_lock(&pvr_dev->ctx_list_lock);
-		}
-		ctx = list_first_entry(&pvr_file->contexts, struct pvr_context, file_link);
+		if (pvr_context_get_if_referenced(ctx))
+			list_add_tail(&ctx->file_link, &pending);
 	}
 	spin_unlock(&pvr_dev->ctx_list_lock);
+
+	/* Contexts can share a VM, so wait for all of them before unmapping. */
+	timeout = msecs_to_jiffies(PVR_CONTEXT_CLOSE_WAIT_MS);
+	list_for_each_entry(ctx, &pending, file_link)
+		timeout = pvr_context_wait_idle(ctx, timeout);
+
+	list_for_each_entry_safe(ctx, tmp, &pending, file_link) {
+		list_del_init(&ctx->file_link);
+		pvr_vm_unmap_all(ctx->vm_ctx);
+		pvr_context_put(ctx);
+	}
 }
 
 /**

@@ -232,6 +232,7 @@ struct bq24190_dev_info {
 	bool				initialized;
 	bool				irq_event;
 	bool				otg_vbus_enabled;
+	bool				otg_vbus_wanted;
 	int				charge_type;
 	u16				sys_min;
 	u16				iprechg;
@@ -565,9 +566,19 @@ static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 	return ret;
 }
 
+/*
+ * The boost converter cannot start into a port that already has a supply on it, and
+ * asking for it anyway only costs the charging, which is switched off first. That is
+ * the case of a hub that passes a charger's power through while the board is its
+ * USB host: whoever switches the port to host asks for VBUS, and VBUS is there.
+ * So the request is remembered and the converter follows the input: on when
+ * nothing supplies the port, left off (and the battery charging) while something
+ * does, and started when that supply goes away (bq24190_check_status()).
+ */
 static int bq24296_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 {
 	union power_supply_propval val = { .intval = bdi->charge_type };
+	u8 pg = 0;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(bdi->dev);
@@ -575,6 +586,21 @@ static int bq24296_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 		dev_warn(bdi->dev, "pm_runtime_get failed: %i\n", ret);
 		return ret;
 	}
+
+	bdi->otg_vbus_wanted = enable;
+	if (enable && !bdi->otg_vbus_enabled) {
+		ret = bq24190_read_mask(bdi, BQ24190_REG_SS,
+					BQ24190_REG_SS_PG_STAT_MASK,
+					BQ24190_REG_SS_PG_STAT_SHIFT, &pg);
+		if (ret < 0)
+			goto out;
+		if (pg) {
+			dev_info(bdi->dev, "VBUS asked for, the port has a supply: charging on\n");
+			goto out;
+		}
+	}
+	if (enable == bdi->otg_vbus_enabled)
+		goto out;
 
 	bdi->otg_vbus_enabled = enable;
 	if (enable) {
@@ -677,7 +703,8 @@ static int bq24296_vbus_is_enabled(struct regulator_dev *dev)
 
 	bdi->otg_vbus_enabled = (val == BQ24296_REG_POC_OTG_CONFIG_OTG);
 
-	return bdi->otg_vbus_enabled;
+	/* asked for and waiting for the port's own supply to go away counts as on */
+	return bdi->otg_vbus_enabled || bdi->otg_vbus_wanted;
 }
 
 static const struct regulator_ops bq24190_vbus_ops = {
@@ -1696,7 +1723,7 @@ static int bq24190_battery_get_property(struct power_supply *psy,
 	struct bq24190_dev_info *bdi = power_supply_get_drvdata(psy);
 	int ret;
 
-	dev_warn(bdi->dev, "warning: /sys/class/power_supply/bq24190-battery is deprecated\n");
+	dev_warn_once(bdi->dev, "warning: /sys/class/power_supply/bq24190-battery is deprecated\n");
 	dev_dbg(bdi->dev, "prop: %d\n", psp);
 
 	ret = pm_runtime_resume_and_get(bdi->dev);
@@ -1741,7 +1768,7 @@ static int bq24190_battery_set_property(struct power_supply *psy,
 	struct bq24190_dev_info *bdi = power_supply_get_drvdata(psy);
 	int ret;
 
-	dev_warn(bdi->dev, "warning: /sys/class/power_supply/bq24190-battery is deprecated\n");
+	dev_warn_once(bdi->dev, "warning: /sys/class/power_supply/bq24190-battery is deprecated\n");
 	dev_dbg(bdi->dev, "prop: %d\n", psp);
 
 	ret = pm_runtime_resume_and_get(bdi->dev);
@@ -1876,6 +1903,11 @@ static void bq24190_check_status(struct bq24190_dev_info *bdi)
 				dev_err(bdi->dev, "Can't access ISC reg: %d\n",
 					ret);
 		}
+
+		/* VBUS was asked for while the port had a supply, and that is gone now */
+		if (bdi->otg_vbus_wanted && !bdi->otg_vbus_enabled &&
+		    !(ss_reg & BQ24190_REG_SS_PG_STAT_MASK))
+			bdi->info->set_otg_vbus(bdi, true);
 
 		if ((bdi->ss_reg & battery_mask_ss) != (ss_reg & battery_mask_ss))
 			alert_battery = true;

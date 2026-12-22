@@ -1496,6 +1496,43 @@ void pvr_queue_kill(struct pvr_queue *queue)
 }
 
 /**
+ * pvr_queue_wait_idle() - Wait for the jobs a queue has handed to the FW.
+ * @queue: Queue to wait on.
+ * @timeout: Time to wait at most, in jiffies.
+ *
+ * Jobs of a queue finish in the order they were submitted, so this waits for
+ * the done fence of the last job in the scheduler's pending list. A killed
+ * queue takes no new jobs (pvr_queue_kill()), but those already submitted to
+ * the CCCB still run.
+ *
+ * Return: the time left of @timeout, 0 if it ran out.
+ */
+long pvr_queue_wait_idle(struct pvr_queue *queue, long timeout)
+{
+	struct dma_fence *fence = NULL;
+	struct pvr_job *job;
+	long ret;
+
+	if (!queue)
+		return timeout;
+
+	spin_lock(&queue->scheduler.job_list_lock);
+	job = list_last_entry_or_null(&queue->scheduler.pending_list, struct pvr_job,
+				      base.list);
+	if (job && job->done_fence)
+		fence = dma_fence_get(job->done_fence);
+	spin_unlock(&queue->scheduler.job_list_lock);
+
+	if (!fence)
+		return timeout;
+
+	ret = dma_fence_wait_timeout(fence, false, timeout);
+	dma_fence_put(fence);
+
+	return ret > 0 ? ret : 0;
+}
+
+/**
  * pvr_queue_destroy() - Destroy a queue.
  * @queue: The queue to destroy.
  * @cleanup_queue_entity: Whether to cleanup the queue entity.

@@ -3,6 +3,7 @@
 
 #include "pvr_device.h"
 #include "pvr_gem.h"
+#include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_fwif.h"
 #include "pvr_rogue_fwif_sf.h"
 #include "pvr_fw_trace.h"
@@ -16,6 +17,8 @@
 #include <linux/dcache.h>
 #include <linux/debugfs.h>
 #include <linux/moduleparam.h>
+#include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
 
@@ -537,6 +540,81 @@ static int pvr_fw_trace_mask_set(void *data, u64 value)
 DEFINE_DEBUGFS_ATTRIBUTE(pvr_fw_trace_mask_fops, pvr_fw_trace_mask_get,
 			 pvr_fw_trace_mask_set, "0x%08llx\n");
 
+/*
+ * A text snapshot of what the firmware and the host each think is going on, for
+ * looking at a GPU that has stopped finishing jobs: firmware power state and
+ * hardware-recovery bookkeeping, how far each side has got in the command
+ * buffers they share, and the interrupt state of the core if it is powered.
+ */
+static int pvr_fw_status_show(struct seq_file *s, void *data)
+{
+	static const char *const dm_names[] = { "gp", "tdm", "geom", "frag", "cdm" };
+	struct pvr_device *pvr_dev = s->private;
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+	struct rogue_fwif_sysdata *sysdata = fw_dev->fwif_sysdata;
+	struct rogue_fwif_osdata *osdata = fw_dev->fwif_osdata;
+	struct rogue_fwif_hwrinfobuf *hwr;
+
+	seq_printf(s, "runtime_pm: %s usage %d lost %d\n",
+		   pm_runtime_status_suspended(dev) ? "suspended" : "active",
+		   atomic_read(&dev->power.usage_count), pvr_dev->lost);
+	seq_printf(s, "fw: initialised %d pow_state %u hwr_state_flags 0x%x fw_faults %u\n",
+		   READ_ONCE(fw_dev->initialised), READ_ONCE(sysdata->pow_state),
+		   READ_ONCE(sysdata->hwr_state_flags), READ_ONCE(sysdata->fw_faults));
+	seq_printf(s, "fw: interrupt_count %u %u kccb_cmds_executed %u\n",
+		   READ_ONCE(osdata->interrupt_count[0]), READ_ONCE(osdata->interrupt_count[1]),
+		   READ_ONCE(osdata->kccb_cmds_executed));
+	seq_printf(s, "kccb: write %u read %u; fwccb: write %u read %u\n",
+		   READ_ONCE(pvr_dev->kccb.ccb.ctrl->write_offset),
+		   READ_ONCE(pvr_dev->kccb.ccb.ctrl->read_offset),
+		   READ_ONCE(pvr_dev->fwccb.ctrl->write_offset),
+		   READ_ONCE(pvr_dev->fwccb.ctrl->read_offset));
+	seq_printf(s, "watchdog: old_kccb_cmds_executed %u stall_count %u\n",
+		   pvr_dev->watchdog.old_kccb_cmds_executed, pvr_dev->watchdog.kccb_stall_count);
+	for (u32 dm = 0; dm < ARRAY_SIZE(dm_names); dm++)
+		seq_printf(s, "dm %s: hwr_recovery_flags 0x%x\n", dm_names[dm],
+			   READ_ONCE(sysdata->hwr_recovery_flags[dm]));
+
+	hwr = pvr_fw_object_vmap(fw_dev->mem.hwrinfobuf_obj);
+	if (!IS_ERR(hwr)) {
+		seq_printf(s, "hwr: counter %u write_index %u\n", hwr->hwr_counter, hwr->write_index);
+		for (u32 dm = 0; dm < ARRAY_SIZE(dm_names); dm++)
+			seq_printf(s, "hwr dm %s: locked_up %u overran %u recovered %u false_detect %u\n",
+				   dm_names[dm], hwr->hwr_dm_locked_up_count[dm],
+				   hwr->hwr_dm_overran_count[dm], hwr->hwr_dm_recovered_count[dm],
+				   hwr->hwr_dm_false_detect_count[dm]);
+		for (u32 i = 0; i < ROGUE_FWIF_HWINFO_MAX; i++) {
+			const struct rogue_hwrinfo *info = &hwr->hwr_info[i];
+
+			if (!info->hwr_number)
+				continue;
+			seq_printf(s, "hwr[%u]: number %u type %u dm %u pid %u frame %u event_status 0x%x recovery_flags 0x%x cr_timer %llu kick %llu reset %llu..%llu\n",
+				   i, info->hwr_number, info->hwr_type, info->dm, info->pid,
+				   info->frame_num, info->event_status, info->hwr_recovery_flags,
+				   info->cr_timer, info->cr_time_of_kick,
+				   info->cr_time_hw_reset_start, info->cr_time_hw_reset_finish);
+		}
+		pvr_fw_object_vunmap(fw_dev->mem.hwrinfobuf_obj);
+	}
+
+	if (pm_runtime_get_if_active(dev) > 0) {
+		seq_printf(s, "cr: event_status 0x%x meta_irq_status 0x%x meta_irq_enable 0x%x sidekick_idle 0x%x clk_status 0x%llx timer %llu\n",
+			   pvr_cr_read32(pvr_dev, ROGUE_CR_EVENT_STATUS),
+			   pvr_cr_read32(pvr_dev, ROGUE_CR_META_SP_MSLVIRQSTATUS),
+			   pvr_cr_read32(pvr_dev, ROGUE_CR_META_SP_MSLVIRQENABLE),
+			   pvr_cr_read32(pvr_dev, ROGUE_CR_SIDEKICK_IDLE),
+			   pvr_cr_read64(pvr_dev, ROGUE_CR_CLK_STATUS),
+			   pvr_cr_read64(pvr_dev, ROGUE_CR_TIMER));
+		pm_runtime_put(dev);
+	} else {
+		seq_puts(s, "cr: not powered\n");
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pvr_fw_status);
+
 void
 pvr_fw_trace_debugfs_init(struct pvr_device *pvr_dev, struct dentry *dir)
 {
@@ -559,4 +637,5 @@ pvr_fw_trace_debugfs_init(struct pvr_device *pvr_dev, struct dentry *dir)
 
 	debugfs_create_file("trace_mask", 0600, dir, pvr_dev,
 			    &pvr_fw_trace_mask_fops);
+	debugfs_create_file("status", 0400, dir, pvr_dev, &pvr_fw_status_fops);
 }
