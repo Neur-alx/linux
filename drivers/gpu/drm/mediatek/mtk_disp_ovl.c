@@ -42,6 +42,20 @@
 #define OVL_PITCH_MSB_2ND_SUBBUF			BIT(16)
 #define DISP_REG_OVL_PITCH(n)			(0x0044 + 0x20 * (n))
 #define OVL_CONST_BLEND					BIT(28)
+/*
+ * Blend factors of the MT8173 OVL, in the upper half of the PITCH register (the
+ * SUR_ALFA field of the vendor's driver): with OVL_SUR_AEN set, the layer is
+ * blended as src * SRC_FACTOR + dst * DST_FACTOR. A factor is 0 (one), 1 (source
+ * alpha) or 2 (one minus source alpha); the vendor's driver writes the same factor
+ * twice, to bits 23:22 and 21:20 for the destination and 19:18 and 17:16 for the
+ * source. Without OVL_SUR_AEN the layer blends in coverage mode.
+ */
+#define OVL_SUR_AEN					BIT(31)
+#define OVL_SUR_DST_FACTOR(f)				((f) << 22 | (f) << 20)
+#define OVL_SUR_SRC_FACTOR(f)				((f) << 18 | (f) << 16)
+#define OVL_SUR_FACTOR_ONE				0
+#define OVL_SUR_FACTOR_SRC_ALPHA			1
+#define OVL_SUR_FACTOR_INV_SRC_ALPHA			2
 #define DISP_REG_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
 #define DISP_REG_OVL_RDMA_GMC(n)		(0x00c8 + 0x20 * (n))
 #define DISP_REG_OVL_ADDR_MT2701		0x0040
@@ -153,6 +167,8 @@ struct mtk_disp_ovl_data {
 	const u32 *formats;
 	size_t num_formats;
 	bool supports_clrfmt_ext;
+	/* premultiplied alpha through the blend factors, not the color format */
+	bool supports_sur_alfa_blend;
 };
 
 /*
@@ -416,9 +432,12 @@ static unsigned int mtk_ovl_fmt_convert(struct mtk_disp_ovl *ovl,
 	 *
 	 * Check blend_modes in the driver data to see if premultiplied mode is supported.
 	 * If not, the hardware only blends in coverage mode, which is the only mode
-	 * those platforms advertise.
+	 * those platforms advertise. Platforms that blend premultiplied pixels through
+	 * the blend factors in the PITCH register have no OVL_CON_CLRFMT_MAN and keep
+	 * the coverage formats.
 	 */
-	if (ovl->data->blend_modes & BIT(DRM_MODE_BLEND_PREMULTI))
+	if ((ovl->data->blend_modes & BIT(DRM_MODE_BLEND_PREMULTI)) &&
+	    !ovl->data->supports_sur_alfa_blend)
 		blend_mode = state->base.pixel_blend_mode;
 
 	switch (fmt) {
@@ -503,6 +522,7 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	unsigned int src_size = (pending->height << 16) | pending->width;
 	unsigned int blend_mode = state->base.pixel_blend_mode;
 	unsigned int ignore_pixel_alpha = 0;
+	unsigned int blend_factors = 0;
 	unsigned int con;
 
 	if (!pending->enable) {
@@ -512,15 +532,27 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	con = mtk_ovl_fmt_convert(ovl, state);
 	if (state->base.fb) {
+		bool has_alpha = state->base.fb->format->has_alpha;
+		bool plane_opaque = state->base.alpha == DRM_BLEND_ALPHA_OPAQUE;
+
 		con |= (state->base.alpha >> 8) & OVL_CON_ALPHA;
 
 		/*
 		 * For SoCs supporting premultiplied blending, always enable alpha blending.
 		 * For coverage-only SoCs, enable alpha blending when has_alpha is set.
+		 * SoCs that blend premultiplied pixels through the blend factors enable it
+		 * when has_alpha is set too, except in "None" mode with an opaque plane:
+		 * such a layer is opaque, and that does not depend on CONST_BLD.
 		 */
-		if ((blend_mode && (ovl->data->blend_modes & BIT(DRM_MODE_BLEND_PREMULTI))) ||
-		    state->base.fb->format->has_alpha)
+		if (ovl->data->supports_sur_alfa_blend) {
+			if (has_alpha &&
+			    (blend_mode != DRM_MODE_BLEND_PIXEL_NONE || !plane_opaque))
+				con |= OVL_CON_AEN;
+		} else if ((blend_mode &&
+			    (ovl->data->blend_modes & BIT(DRM_MODE_BLEND_PREMULTI))) ||
+			   has_alpha) {
 			con |= OVL_CON_AEN;
+		}
 
 		/*
 		 * Although the alpha channel can be ignored, CONST_BLD must be enabled
@@ -528,8 +560,21 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 		 * For RGB888 related formats, whether CONST_BLD is enabled or not won't
 		 * affect the result. Therefore we use !has_alpha as the condition.
 		 */
-		if (blend_mode == DRM_MODE_BLEND_PIXEL_NONE || !state->base.fb->format->has_alpha)
+		if (blend_mode == DRM_MODE_BLEND_PIXEL_NONE || !has_alpha)
 			ignore_pixel_alpha = OVL_CONST_BLEND;
+
+		/*
+		 * Premultiplied pixels: src * 1 + dst * (1 - src alpha). It is not known
+		 * whether the hardware scales the source by the plane alpha when the
+		 * source factor is one, so a layer with a plane alpha below opaque stays
+		 * in coverage mode: exact where its pixels are opaque or transparent,
+		 * too dark where they are partly transparent, as before.
+		 */
+		if (ovl->data->supports_sur_alfa_blend && has_alpha && plane_opaque &&
+		    blend_mode == DRM_MODE_BLEND_PREMULTI)
+			blend_factors = OVL_SUR_AEN |
+					OVL_SUR_SRC_FACTOR(OVL_SUR_FACTOR_ONE) |
+					OVL_SUR_DST_FACTOR(OVL_SUR_FACTOR_INV_SRC_ALPHA);
 	}
 
 	/*
@@ -555,7 +600,7 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	mtk_ddp_write_relaxed(cmdq_pkt, con, &ovl->cmdq_reg, ovl->regs,
 			      DISP_REG_OVL_CON(idx));
-	mtk_ddp_write_relaxed(cmdq_pkt, pitch_lsb | ignore_pixel_alpha,
+	mtk_ddp_write_relaxed(cmdq_pkt, pitch_lsb | ignore_pixel_alpha | blend_factors,
 			      &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_PITCH(idx));
 	mtk_ddp_write_relaxed(cmdq_pkt, src_size, &ovl->cmdq_reg, ovl->regs,
 			      DISP_REG_OVL_SRC_SIZE(idx));
@@ -741,9 +786,12 @@ static const struct mtk_disp_ovl_data mt8173_ovl_driver_data = {
 	.gmc_bits = 8,
 	.layer_nr = 4,
 	.fmt_rgb565_is_0 = true,
-	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE),
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
+	.supports_sur_alfa_blend = true,
 };
 
 static const struct mtk_disp_ovl_data mt8183_ovl_driver_data = {
