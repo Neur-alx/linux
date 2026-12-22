@@ -79,6 +79,14 @@ static const struct mtk_mdp_fmt mtk_mdp_formats[] = {
 		.num_comp	= 3,
 		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
 				  MTK_MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_NV12,
+		.depth		= { 12 },
+		.row_depth	= { 8 },
+		.num_planes	= 1,
+		.num_comp	= 2,
+		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
+				  MTK_MDP_FMT_FLAG_CAPTURE,
 	}
 };
 
@@ -748,7 +756,6 @@ static int mtk_mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		mtk_mdp_err("[%d] try_fmt failed, type:%d", ctx->id, f->type);
 		return -EINVAL;
 	}
-	frame->fmt = fmt;
 
 	/*
 	 * Allocated buffers have the plane count and sizes of the format they
@@ -759,6 +766,8 @@ static int mtk_mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		dev_dbg(&ctx->mdp_dev->pdev->dev, "queue %d busy", f->type);
 		return -EBUSY;
 	}
+
+	frame->fmt = fmt;
 
 	pix_mp = &f->fmt.pix_mp;
 	for (i = 0; i < frame->fmt->num_planes; i++) {

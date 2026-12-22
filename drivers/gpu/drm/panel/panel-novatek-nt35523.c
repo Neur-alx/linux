@@ -210,8 +210,13 @@ static ssize_t dsi_status_show(struct device *dev, struct device_attribute *attr
 {
 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(dev);
 	static const u8 regs[] = { 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x05 };
+	struct nt35523 *ctx = mipi_dsi_get_drvdata(dsi);
 	ssize_t len = 0;
 	unsigned int i;
+
+	/* the host is powered down along with the panel */
+	if (!ctx->panel.prepared)
+		return sysfs_emit(buf, "off\n");
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		u8 val = 0;

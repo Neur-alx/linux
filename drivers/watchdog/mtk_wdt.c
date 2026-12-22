@@ -77,6 +77,30 @@
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
 
+/*
+ * What a running watchdog does across system sleep (suspend-to-idle included):
+ *
+ *   0  stopped before the devices are suspended and started after they are
+ *      resumed, which is what this driver always did. A device callback that
+ *      hangs on the way down or up then hangs the machine for good.
+ *   1  stopped only while the machine is asleep: it is reloaded when the
+ *      transition starts, runs through the suspend and resume callbacks of
+ *      every device, is stopped in the noirq phase and started again first
+ *      thing in the noirq phase of the resume. Whoever feeds it is frozen all
+ *      that time, so each half of the transition has one timeout to finish in.
+ *   2  never stopped: a sleep that lasts longer than the timeout ends in a
+ *      reset. For testing wake-up sources with a safety net.
+ *
+ * Read once per transition, in the prepare phase.
+ */
+enum {
+	MTK_WDT_SUSPEND_STOP,
+	MTK_WDT_SUSPEND_GUARD,
+	MTK_WDT_SUSPEND_RUN,
+};
+
+static unsigned int suspend_guard = MTK_WDT_SUSPEND_GUARD;
+
 struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
 	void __iomem *wdt_base;
@@ -88,6 +112,7 @@ struct mtk_wdt_dev {
 	bool has_swsysrst_en;
 	const u8 *toprgu_sw_rst_tb;
 	int toprgu_sw_rst_num;
+	unsigned int suspend_guard;
 };
 
 struct mtk_wdt_data {
@@ -592,13 +617,66 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static bool mtk_wdt_counting(struct mtk_wdt_dev *mtk_wdt)
+{
+	return watchdog_active(&mtk_wdt->wdt_dev) ||
+	       watchdog_hw_running(&mtk_wdt->wdt_dev);
+}
+
+static int mtk_wdt_prepare(struct device *dev)
+{
+	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	mtk_wdt->suspend_guard = min_t(unsigned int, suspend_guard, MTK_WDT_SUSPEND_RUN);
+
+	/* user space is frozen by now and gave it its last reload up to a period ago */
+	if (mtk_wdt->suspend_guard != MTK_WDT_SUSPEND_STOP &&
+	    mtk_wdt_counting(mtk_wdt))
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+
+	return 0;
+}
+
 static int mtk_wdt_suspend(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&mtk_wdt->wdt_dev) ||
-	    watchdog_hw_running(&mtk_wdt->wdt_dev))
+	if (!mtk_wdt_counting(mtk_wdt))
+		return 0;
+
+	if (mtk_wdt->suspend_guard == MTK_WDT_SUSPEND_STOP)
 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
+	else
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+
+	return 0;
+}
+
+static int mtk_wdt_suspend_noirq(struct device *dev)
+{
+	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	if (!mtk_wdt_counting(mtk_wdt))
+		return 0;
+
+	if (mtk_wdt->suspend_guard == MTK_WDT_SUSPEND_GUARD)
+		mtk_wdt_stop(&mtk_wdt->wdt_dev);
+	else if (mtk_wdt->suspend_guard == MTK_WDT_SUSPEND_RUN)
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+
+	return 0;
+}
+
+static int mtk_wdt_resume_noirq(struct device *dev)
+{
+	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	/* the register writes of a start are harmless on one that still runs */
+	if (mtk_wdt->suspend_guard != MTK_WDT_SUSPEND_STOP &&
+	    mtk_wdt_counting(mtk_wdt)) {
+		mtk_wdt_start(&mtk_wdt->wdt_dev);
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+	}
 
 	return 0;
 }
@@ -607,13 +685,24 @@ static int mtk_wdt_resume(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&mtk_wdt->wdt_dev) ||
-	    watchdog_hw_running(&mtk_wdt->wdt_dev)) {
+	if (!mtk_wdt_counting(mtk_wdt))
+		return 0;
+
+	if (mtk_wdt->suspend_guard == MTK_WDT_SUSPEND_STOP)
 		mtk_wdt_start(&mtk_wdt->wdt_dev);
-		mtk_wdt_ping(&mtk_wdt->wdt_dev);
-	}
+	mtk_wdt_ping(&mtk_wdt->wdt_dev);
 
 	return 0;
+}
+
+static void mtk_wdt_complete(struct device *dev)
+{
+	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	/* the last reload before user space is thawed and takes over again */
+	if (mtk_wdt->suspend_guard != MTK_WDT_SUSPEND_STOP &&
+	    mtk_wdt_counting(mtk_wdt))
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
 }
 
 static const struct of_device_id mtk_wdt_dt_ids[] = {
@@ -633,8 +722,12 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, mtk_wdt_dt_ids);
 
-static DEFINE_SIMPLE_DEV_PM_OPS(mtk_wdt_pm_ops,
-				mtk_wdt_suspend, mtk_wdt_resume);
+static const struct dev_pm_ops mtk_wdt_pm_ops = {
+	.prepare = pm_sleep_ptr(mtk_wdt_prepare),
+	.complete = pm_sleep_ptr(mtk_wdt_complete),
+	SYSTEM_SLEEP_PM_OPS(mtk_wdt_suspend, mtk_wdt_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_wdt_suspend_noirq, mtk_wdt_resume_noirq)
+};
 
 static struct platform_driver mtk_wdt_driver = {
 	.probe		= mtk_wdt_probe,
@@ -649,6 +742,10 @@ module_platform_driver(mtk_wdt_driver);
 
 module_param(timeout, uint, 0);
 MODULE_PARM_DESC(timeout, "Watchdog heartbeat in seconds");
+
+module_param(suspend_guard, uint, 0644);
+MODULE_PARM_DESC(suspend_guard,
+		 "Across system sleep: 0 = stopped for the whole transition, 1 = stopped only while asleep (default), 2 = never stopped");
 
 module_param(nowayout, bool, 0);
 MODULE_PARM_DESC(nowayout, "Watchdog cannot be stopped once started (default="
