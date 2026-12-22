@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Device Tree for Xiaomi Mi Pad 3 (cappu)
- * SoC: MediaTek MT8176 (4x Cortex-A53 + 2x Cortex-A72)
+ * Minimal Milestone-1 Device Tree for Xiaomi Mi Pad 3 (cappu)
+ * SoC: MediaTek MT8176 (MT8173 family: 4x Cortex-A53 + 2x Cortex-A72)
+ * Target: Boot proof via USB Gadget Ethernet (mtu3) + eMMC + MT6397 PMIC
  */
 
 /dts-v1/;
@@ -144,9 +145,13 @@
 	};
 
 	sound: sound {
-		compatible = "mediatek,mt8173-rt5659";
+		compatible = "xiaomi,cappu-sound";
 		mediatek,platform = <&afe>;
-		mediatek,audio-codec = <&rt5659 &tfa9891_l &tfa9891_r>;
+		mediatek,audio-codec = <&rt5659>;
+		/* left, right: "left" is 0x34 in the stock amplifier firmware container */
+		mediatek,speaker-amps = <&tfa9891_left &tfa9891_right>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_i2s_pins>;
 	};
 };
 
@@ -163,6 +168,12 @@
 	dummyreadbuffer@5ffff000 {
 		compatible = "vcore_dvfs-reserve-memory";
 		reg = <0x0 0x5ffff000 0x0 0x00002000>;
+		no-map;
+	};
+
+	/* stock: "minirdump-reserve-memory", crash record area read by LK */
+	minirdump@444f0000 {
+		reg = <0x0 0x444f0000 0x0 0x00010000>;
 		no-map;
 	};
 };
@@ -635,6 +646,15 @@
 		};
 	};
 
+	/* ID output of the TUSB320, open drain: needs the pull-up */
+	usb_id_pins: usb-id-pins {
+		pins-id {
+			pinmux = <MT8173_PIN_16_IDDIG__FUNC_GPIO16>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
 	tusb320_pins: tusb320-pins {
 		pins-int {
 			pinmux = <MT8173_PIN_88_SRCLKENAI__FUNC_GPIO88>;
@@ -651,19 +671,7 @@
 		};
 	};
 
-	rt5659_pins: rt5659-pins {
-		pins-reset {
-			pinmux = <MT8173_PIN_33_DAICLK__FUNC_GPIO33>;
-			output-high;
-		};
-		pins-irq {
-			pinmux = <MT8173_PIN_36_DAISYNC__FUNC_GPIO36>;
-			input-enable;
-			bias-disable;
-		};
-	};
-
-	audio_pins_default: audio-pins-default {
+	audio_i2s_pins: audio-i2s-pins {
 		pins-i2s1 {
 			pinmux = <MT8173_PIN_128_I2S0_LRCK__FUNC_I2S1_WS>,
 				 <MT8173_PIN_129_I2S0_BCK__FUNC_I2S1_BCK>,
@@ -671,10 +679,24 @@
 				 <MT8173_PIN_131_I2S0_DATA0__FUNC_I2S1_DO_1>;
 			bias-disable;
 		};
+
 		pins-i2s2 {
 			pinmux = <MT8173_PIN_6_EINT6__FUNC_I2S2_BCK>,
 				 <MT8173_PIN_7_EINT7__FUNC_I2S2_DI_1>,
 				 <MT8173_PIN_12_EINT12__FUNC_I2S2_WS>;
+			bias-disable;
+		};
+	};
+
+	codec_pins: codec-pins {
+		pins-reset {
+			pinmux = <MT8173_PIN_33_DAICLK__FUNC_GPIO33>;
+			bias-disable;
+		};
+
+		pins-irq {
+			pinmux = <MT8173_PIN_36_DAISYNC__FUNC_GPIO36>;
+			input-enable;
 			bias-disable;
 		};
 	};
@@ -711,20 +733,24 @@
 		};
 	};
 
-	camera_1_mclk_pins: camera-1-mclk-pins {
-		pins-mclk {
-			pinmux = <MT8173_PIN_41_CMMCLK__FUNC_CMMCLK>;
-		};
-	};
-
-	camera_2_mclk_pins: camera-2-mclk-pins {
+	/*
+	 * The CM2MCLK pad has 4/8/12/16 mA steps only; stock asks for 6 mA, so it gets
+	 * the next step up.
+	 */
+	front_camera_pins: front-camera-pins {
 		pins-mclk {
 			pinmux = <MT8173_PIN_39_CM2MCLK__FUNC_CM2MCLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
 		};
 	};
 
-	camera_1_rst_pins: camera-1-rst-pins {
-		pins-rst {
+	rear_camera_pins: rear-camera-pins {
+		pins-mclk {
+			pinmux = <MT8173_PIN_41_CMMCLK__FUNC_CMMCLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+		};
+
+		pins-reset {
 			pinmux = <MT8173_PIN_15_EINT15__FUNC_GPIO15>;
 			output-low;
 		};
@@ -759,6 +785,7 @@
 		pinctrl-0 = <&touch_pins>;
 		vcc-supply = <&mt6397_vgp6_reg>;
 		iovcc-supply = <&mt6397_vgp4_reg>;
+		panel = <&panel>;
 		touchscreen-size-x = <1536>;
 		touchscreen-size-y = <2048>;
 		/* Capacitive buttons below 1536x2048 active area (from stock ft5x46_ts.c) */
@@ -936,68 +963,75 @@
 		ti,system-minimum-microvolt = <3500000>;
 		omit-battery-class;
 		disable-reset;
+
+		usb_otg_vbus: usb-otg-vbus { };
 	};
 };
 
+/*
+ * Cameras, as in the stock tree (xiaomi8176_tb_c9_n.dts kd_camera_hw1/2, mt_cam.c):
+ *   rear  S5K3L8, i2c3 0x2d, CSI0 4 lanes, MCLK1 (CMMCLK)  -> seninf mux 3 -> camsv0
+ *   front S5K5E8, i2c3 0x10, CSI1 2 lanes, MCLK2 (CM2MCLK) -> seninf mux 4 -> camsv1
+ */
 &i2c3 {
-	clock-frequency = <400000>;
 	status = "okay";
+	clock-frequency = <400000>;
 
-	/*
-	 * Rear AF VCM is actually DW9763 (driven by dongwoon,dw9714);
-	 * ID pin pulled low selects 8-bit 0x1c -> 7-bit 0x0e (stock DTS
-	 * listed stale 0x0c, DW9714AF.c hardcodes 0x1c).
-	 */
+	camera@10 {
+		compatible = "samsung,s5k5e8";
+		reg = <0x10>;
+		clocks = <&seninf 1>;
+		assigned-clocks = <&seninf 1>;
+		assigned-clock-rates = <24000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&front_camera_pins>;
+		reset-gpios = <&pio6397 15 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio6397 20 GPIO_ACTIVE_LOW>;
+		vdda-supply = <&mt6397_vcama_reg>;
+		vddio-supply = <&mt6397_vgp2_reg>;
+		vddd-supply = <&mt6397_vgp1_reg>;
+		orientation = <0>;
+		/* stock getSensorOrientation: Android SENSOR_ORIENTATION 270 */
+		rotation = <90>;
+
+		port {
+			front_camera_out: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <418000000>;
+				remote-endpoint = <&seninf_csi1_in>;
+			};
+		};
+	};
+
 	af_rear: focus@e {
 		compatible = "dongwoon,dw9714";
 		reg = <0x0e>;
 		vcc-supply = <&mt6397_vgp3_reg>;
 	};
 
-	cam_front: camera@10 {
-		compatible = "samsung,s5k5e8";
-		reg = <0x10>;
-		clocks = <&seninf 1>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&camera_2_mclk_pins>;
-		reset-gpios = <&pio6397 15 GPIO_ACTIVE_LOW>;
-		powerdown-gpios = <&pio6397 20 GPIO_ACTIVE_LOW>;
-		vdda-supply = <&mt6397_vcama_reg>;
-		vddd-supply = <&mt6397_vgp1_reg>;
-		vddio-supply = <&mt6397_vgp2_reg>;
-		orientation = <0>;
-		rotation = <0>;
-
-		port {
-			cam_front_ep: endpoint {
-				remote-endpoint = <&seninf_csi1_ep>;
-				data-lanes = <1 2>;
-				link-frequencies = /bits/ 64 <420000000>;
-			};
-		};
-	};
-
-	cam_rear: camera@2d {
+	camera@2d {
 		compatible = "samsung,s5k3l8";
 		reg = <0x2d>;
 		clocks = <&seninf 0>;
-		clock-frequency = <24000000>;
+		assigned-clocks = <&seninf 0>;
+		assigned-clock-rates = <24000000>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&camera_1_mclk_pins &camera_1_rst_pins>;
+		pinctrl-0 = <&rear_camera_pins>;
 		reset-gpios = <&pio 15 GPIO_ACTIVE_LOW>;
-		avdd-supply = <&mt6397_vcama_reg>;
-		dvdd-supply = <&mt6397_vgp1_reg>;
-		vio-supply = <&mt6397_vgp2_reg>;
-		aux-supply = <&mt6397_vgp3_reg>;
+		afvdd-supply = <&mt6397_vgp3_reg>;
+		vdda-supply = <&mt6397_vcama_reg>;
+		vddio-supply = <&mt6397_vgp2_reg>;
+		vddd-supply = <&mt6397_vgp1_reg>;
 		lens-focus = <&af_rear>;
 		orientation = <1>;
-		rotation = <0>;
+		/* stock getSensorOrientation: Android SENSOR_ORIENTATION 90 */
+		rotation = <270>;
 
 		port {
-			cam_rear_ep: endpoint {
-				remote-endpoint = <&seninf_csi0_ep>;
+			rear_camera_out: endpoint {
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <562000000>;
+				remote-endpoint = <&seninf_csi0_in>;
 			};
 		};
 	};
@@ -1074,27 +1108,29 @@
 		compatible = "realtek,rt5659";
 		reg = <0x1b>;
 		#sound-dai-cells = <1>;
-		interrupts-extended = <&pio 36 IRQ_TYPE_EDGE_BOTH>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&rt5659_pins>;
-		reset-gpios = <&pio 33 GPIO_ACTIVE_HIGH>;
-		clocks = <&topckgen CLK_TOP_I2S1_M_SEL>;
-		clock-names = "mclk";
+		pinctrl-0 = <&codec_pins>;
+		/* the codec's GPIO1 as interrupt output: jack detection through its JD3 */
+		interrupts-extended = <&pio 36 IRQ_TYPE_EDGE_BOTH>;
 		realtek,jd-src = <1>;
+		/*
+		 * The driver looks for "reset-gpios" (its binding says realtek,reset-gpios)
+		 * and drives it to the asserted level to run the chip: high, as the stock
+		 * driver does with its rst-gpio.
+		 */
+		reset-gpios = <&pio 33 GPIO_ACTIVE_HIGH>;
 	};
 
-	tfa9891_l: audio-codec@34 {
+	tfa9891_left: audio-codec@34 {
 		compatible = "nxp,tfa9891";
 		reg = <0x34>;
 		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left";
 	};
 
-	tfa9891_r: audio-codec@37 {
+	tfa9891_right: audio-codec@37 {
 		compatible = "nxp,tfa9891";
 		reg = <0x37>;
 		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right";
 	};
 
 	tusb320@47 {
@@ -1108,8 +1144,6 @@
 
 &afe {
 	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&audio_pins_default>;
 };
 
 &mmc0 {
@@ -1159,9 +1193,24 @@
 
 &ssusb {
 	vusb33-supply = <&mt6397_vusb_reg>;
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	maximum-speed = "high-speed";
 	status = "okay";
+
+	connector {
+		compatible = "gpio-usb-b-connector", "usb-b-connector";
+		label = "USB-C";
+		id-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
+		vbus-supply = <&usb_otg_vbus>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_id_pins>;
+	};
+};
+
+&u2port0 {
+	mediatek,eye-term = <1>;
 };
 
 &uart0 {
@@ -1185,8 +1234,6 @@
 };
 
 &mmsys {
-	/delete-property/ mboxes;
-
 	port {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -1384,7 +1431,7 @@
 		};
 	};
 
-	panel@0 {
+	panel: panel@0 {
 		compatible = "xiaomi,cappu-nt35523";
 		reg = <0>;
 		vddio-supply = <&panel_1v8>;
@@ -1437,123 +1484,67 @@
 	assigned-clock-rates = <0>, <650000000>;
 };
 
-&{/soc} {
-	seninf: seninf@15008000 {
-		compatible = "mediatek,mt8176-seninf", "mediatek,mt8173-seninf";
-		reg = <0 0x15008000 0 0x1000>,
-		      <0 0x10217000 0 0x3000>,
-		      <0 0x1500c000 0 0x1000>;
-		reg-names = "seninf", "mipi_ana", "mipi_cfg";
-		power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
-		clocks = <&imgsys CLK_IMG_CAM_SMI>,
-			 <&imgsys CLK_IMG_CAM_CAM>,
-			 <&imgsys CLK_IMG_SEN_TG>,
-			 <&imgsys CLK_IMG_SEN_CAM>,
-			 <&topckgen CLK_TOP_CAMTG_SEL>;
-		clock-names = "cam_smi", "cam_cam", "sen_tg",
-			      "sen_cam", "camtg_sel";
-		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
-		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D26>;
-		#clock-cells = <1>;
+&csi0_phy {
+	status = "okay";
+};
 
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
+&csi1_phy {
+	status = "okay";
+};
 
-			port@0 {
-				reg = <0>;
-				seninf_csi0_ep: endpoint {
-					remote-endpoint = <&cam_rear_ep>;
-					data-lanes = <1 2 3 4>;
-				};
-			};
+/* unused, but seninf takes all three PHYs */
+&csi2_phy {
+	status = "okay";
+};
 
-			port@1 {
-				reg = <1>;
-				seninf_csi1_ep: endpoint {
-					remote-endpoint = <&cam_front_ep>;
-					data-lanes = <1 2>;
-				};
-			};
+&seninf {
+	status = "okay";
+};
 
-			port@2 {
-				reg = <2>;
-				seninf_camsv0_ep: endpoint {
-					remote-endpoint = <&camsv0_ep>;
-				};
-			};
-
-			port@3 {
-				reg = <3>;
-				seninf_camsv1_ep: endpoint {
-					remote-endpoint = <&camsv1_ep>;
-				};
-			};
-		};
-	};
-
-	camsv0: camsv@15009000 {
-		compatible = "mediatek,mt8176-camsv", "mediatek,mt8173-camsv";
-		reg = <0 0x15009000 0 0x0040>,
-		      <0 0x15009208 0 0x0020>,
-		      <0 0x15009400 0 0x0100>;
-		interrupts = <GIC_SPI 214 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&imgsys CLK_IMG_CAM_CAM>,
-			 <&imgsys CLK_IMG_SEN_TG>,
-			 <&imgsys CLK_IMG_CAM_SV>;
-		clock-names = "cam", "camtg", "camsv";
-		iommus = <&iommu M4U_PORT_IMGO>;
-		mediatek,larb = <&larb2>;
-		power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-				camsv0_ep: endpoint {
-					remote-endpoint = <&seninf_camsv0_ep>;
-				};
-			};
-		};
-	};
-
-	camsv1: camsv@15009800 {
-		compatible = "mediatek,mt8176-camsv", "mediatek,mt8173-camsv";
-		reg = <0 0x15009800 0 0x0040>,
-		      <0 0x15009228 0 0x0020>,
-		      <0 0x15009c00 0 0x0100>;
-		interrupts = <GIC_SPI 215 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&imgsys CLK_IMG_CAM_CAM>,
-			 <&imgsys CLK_IMG_SEN_TG>,
-			 <&imgsys CLK_IMG_CAM_SV>;
-		clock-names = "cam", "camtg", "camsv";
-		iommus = <&iommu M4U_PORT_IMGO_D>;
-		mediatek,larb = <&larb2>;
-		power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-				camsv1_ep: endpoint {
-					remote-endpoint = <&seninf_camsv1_ep>;
-				};
-			};
-		};
+&seninf_csi0 {
+	seninf_csi0_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&rear_camera_out>;
 	};
 };
 
+&seninf_csi1 {
+	seninf_csi1_in: endpoint {
+		data-lanes = <1 2>;
+		remote-endpoint = <&front_camera_out>;
+	};
+};
+
+&camsv0 {
+	status = "okay";
+};
+
+&camsv1 {
+	status = "okay";
+};
+
 &cpu_thermal {
+	sustainable-power = <4000>;
+
+	trips {
+		threshold: trip-point0 {
+			temperature = <78000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
 	cooling-maps {
 		map0 {
 			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			contribution = <1024>;
+		};
+
+		map1 {
+			contribution = <3072>;
 		};
 	};
 };
