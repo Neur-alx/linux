@@ -537,6 +537,14 @@ config COMMON_CLK_MT8173_IMGSYS
 	help
 	  This driver supports MediaTek MT8173 imgsys clocks.
 
+config COMMON_CLK_MT8176_SENINF_MCLK
+	tristate "MediaTek MT8173/MT8176 SENINF sensor MCLK provider"
+	depends on COMMON_CLK_MT8173_IMGSYS
+	depends on PM
+	help
+	  Provides the 24 MHz sensor MCLK1/MCLK2 outputs derived from
+	  48 MHz camtg_sel via the MT8173/MT8176 SENINF timing generators.
+
 config COMMON_CLK_MT8173_MFGTOP
 	tristate "Clock and power driver for MediaTek MT8173 mfgtop"
 	depends on COMMON_CLK_MT8173
