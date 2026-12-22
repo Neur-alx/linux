@@ -170,13 +170,11 @@ struct mtk_vcodec_dec_request {
  * @empty_flush_buf: a fake size-0 capture buffer that indicates flush. Used
  *		     for stateful decoder.
  * @is_flushing: set to true if flushing is in progress.
- * @has_stopped: set when a drain has completed: the decoder takes, but does
- *		 not decode, new OUTPUT buffers until it is restarted. Used for
- *		 the stateful decoder.
- * @res_chg_pending: a resolution change has been signalled and CAPTURE not set
- *		     up again yet. Used for the stateful decoder.
- * @bs_copy: copy of a bitstream that data_offset moves off the alignment the
- *	     decoders need. Used for the stateful decoder.
+ * @has_stopped: set when a drain has completed.
+ * @res_chg_pending: a resolution change has been signalled.
+ * @bs_copy: scratch buffer for OUTPUT bitstreams that need copy/padding.
+ * @last_buf_pending: return the next CAPTURE buffer queued as the LAST one
+ *                    (a resolution change found no buffer to flag).
  *
  * @current_codec: current set input codec, in V4L2 pixel format
  * @capture_fourcc: capture queue type in V4L2 pixel format
@@ -228,6 +226,7 @@ struct mtk_vcodec_dec_ctx {
 	bool has_stopped;
 	bool res_chg_pending;
 	struct mtk_vcodec_mem bs_copy;
+	bool last_buf_pending;
 
 	u32 current_codec;
 	u32 capture_fourcc;

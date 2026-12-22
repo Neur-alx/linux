@@ -1187,8 +1187,7 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	inst->total_frm_cnt++;
 
 DECODE_ERROR:
-	/* also for a positive error, the status the firmware returned */
-	if (ret)
+	if (ret < 0)
 		vp9_add_to_fb_free_list(inst, fb);
 
 	return ret;

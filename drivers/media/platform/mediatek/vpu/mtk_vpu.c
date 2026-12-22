@@ -73,8 +73,12 @@
  * SCPSYS (SPM) register that powers the TCM SRAM: one power-down bit per
  * 32 KB bank of the 128 KB that PTCM and DTCM use.
  */
+#define SPM_POWERON_CONFIG_SET	0x0000
+#define SPM_REGWR_CFG_KEY	(0x0b16U << 16)
+#define SPM_REGWR_EN		BIT(0)
 #define SPM_MD32_SRAM_CON	0x02c8
 #define MD32_SRAM_PDN		GENMASK(3, 0)
+
 
 /* vpu inter-processor communication interrupt */
 #define VPU_IPC_INT		BIT(8)
@@ -755,12 +759,6 @@ int vpu_load_firmware(struct platform_device *pdev)
 
 	mutex_lock(&vpu->vpu_mutex);
 
-	/* another client may have loaded it while the mutex was dropped */
-	if (vpu->fw_loaded) {
-		ret = 0;
-		goto OUT_LOAD_FW;
-	}
-
 	run->signaled = false;
 	dev_dbg(vpu->dev, "firmware request\n");
 	/* Downloading program firmware to device*/
@@ -777,10 +775,8 @@ int vpu_load_firmware(struct platform_device *pdev)
 		goto OUT_LOAD_FW;
 	}
 
-	/*
-	 * boot up vpu: a message sent to a firmware that then hung or was
-	 * reset may still be flagged, and is not for the new one
-	 */
+	vpu->fw_loaded = true;
+	/* boot up vpu */
 	vpu_ipi_forget(vpu);
 	vpu_cfg_writel(vpu, 0x0, HOST_TO_VPU);
 	vpu_cfg_writel(vpu, 0x1, VPU_RESET);
@@ -789,19 +785,15 @@ int vpu_load_firmware(struct platform_device *pdev)
 					       run->signaled,
 					       msecs_to_jiffies(INIT_TIMEOUT_MS)
 					       );
-	if (ret <= 0) {
-		/* stop it, so that the next open tries again */
-		vpu_cfg_writel(vpu, 0x0, VPU_RESET);
-		if (ret == 0) {
-			ret = -ETIME;
-			dev_err(dev, "wait vpu initialization timeout!\n");
-		} else {
-			dev_err(dev, "wait vpu interrupted by a signal!\n");
-		}
+	if (ret == 0) {
+		ret = -ETIME;
+		dev_err(dev, "wait vpu initialization timeout!\n");
+		goto OUT_LOAD_FW;
+	} else if (-ERESTARTSYS == ret) {
+		dev_err(dev, "wait vpu interrupted by a signal!\n");
 		goto OUT_LOAD_FW;
 	}
 
-	vpu->fw_loaded = true;
 	ret = 0;
 	dev_info(dev, "vpu is ready. Fw version %s\n", run->fw_ver);
 
@@ -1041,6 +1033,8 @@ static int vpu_sram_power_on(struct mtk_vpu *vpu)
 	if (!scpsys)
 		return 0;
 
+	regmap_write(scpsys, SPM_POWERON_CONFIG_SET,
+		     SPM_REGWR_CFG_KEY | SPM_REGWR_EN);
 	ret = regmap_clear_bits(scpsys, SPM_MD32_SRAM_CON, MD32_SRAM_PDN);
 	if (ret)
 		return ret;

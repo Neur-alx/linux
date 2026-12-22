@@ -440,10 +440,8 @@ static int ep0_handle_feature(struct mtu3 *mtu,
 static int handle_standard_request(struct mtu3 *mtu,
 			  struct usb_ctrlrequest *setup)
 {
-	void __iomem *mbase = mtu->mac_base;
 	enum usb_device_state state = mtu->g.state;
 	int handled = -EINVAL;
-	u32 dev_conf;
 	u16 value;
 
 	value = le16_to_cpu(setup->wValue);
@@ -455,15 +453,18 @@ static int handle_standard_request(struct mtu3 *mtu,
 		mtu->address = (u8) (value & 0x7f);
 		dev_dbg(mtu->dev, "set address to 0x%x\n", mtu->address);
 
-		dev_conf = mtu3_readl(mbase, U3D_DEVICE_CONF);
-		dev_conf &= ~DEV_ADDR_MSK;
-		dev_conf |= DEV_ADDR(mtu->address);
-		mtu3_writel(mbase, U3D_DEVICE_CONF, dev_conf);
-
 		if (mtu->address)
 			usb_gadget_set_state(&mtu->g, USB_STATE_ADDRESS);
 		else
 			usb_gadget_set_state(&mtu->g, USB_STATE_DEFAULT);
+
+		{
+			u32 dev_conf = mtu3_readl(mtu->mac_base, U3D_DEVICE_CONF);
+
+			dev_conf &= ~DEV_ADDR_MSK;
+			dev_conf |= DEV_ADDR(mtu->address);
+			mtu3_writel(mtu->mac_base, U3D_DEVICE_CONF, dev_conf);
+		}
 
 		handled = 1;
 		break;
