@@ -448,6 +448,7 @@ pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
 {
 	struct pvr_queue_fence *cccb_fence;
 	unsigned int native_deps_remaining;
+	struct dma_fence *fence;
 
 	/* If the fence is NULL, that means we already checked that we had
 	 * enough space in the cccb for our job.
@@ -479,9 +480,14 @@ pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
 		pvr_queue_cccb_fence_init(job->cccb_fence, queue);
 
 out_unlock:
+	/* Take the reference under the lock: once the job is in the CCCB fence
+	 * context, pvr_queue_check_job_waiting_for_cccb_space() may signal the
+	 * fence and drop the job's reference as soon as the lock is released.
+	 */
+	fence = dma_fence_get(job->cccb_fence);
 	mutex_unlock(&queue->cccb_fence_ctx.job_lock);
 
-	return dma_fence_get(job->cccb_fence);
+	return fence;
 }
 
 /**
