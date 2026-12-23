@@ -434,25 +434,13 @@ static int vidioc_vdec_g_selection(struct file *file, void *priv,
 	q_data = &ctx->q_data[MTK_Q_DATA_DST];
 
 	switch (s->target) {
-	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
-		/*
-		 * The visible rectangle (dev-decoder.rst), which for H.264 is
-		 * the stream's cropping rectangle and not the picture size the
-		 * firmware reports, which is a whole number of macroblocks.
-		 */
-		if (!vdec_if_get_param(ctx, GET_PARAM_CROP_INFO, &s->r))
-			break;
-		s->r.left = 0;
-		s->r.top = 0;
-		s->r.width = ctx->picinfo.pic_w;
-		s->r.height = ctx->picinfo.pic_h;
-		break;
 	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 		s->r.left = 0;
 		s->r.top = 0;
 		s->r.width = ctx->picinfo.buf_w;
 		s->r.height = ctx->picinfo.buf_h;
 		break;
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
 	case V4L2_SEL_TGT_COMPOSE:
 		if (vdec_if_get_param(ctx, GET_PARAM_CROP_INFO, &(s->r))) {
 			/* set to default value if header info not ready yet*/
