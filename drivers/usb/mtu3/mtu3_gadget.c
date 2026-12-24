@@ -588,6 +588,7 @@ static int mtu3_gadget_stop(struct usb_gadget *g)
 
 	stop_activity(mtu);
 	mtu->gadget_driver = NULL;
+	usb_gadget_set_state(g, USB_STATE_NOTATTACHED);
 
 	if (mtu->ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
 		mtu3_stop(mtu);
