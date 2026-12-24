@@ -98,6 +98,9 @@ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	s32 err;
 	u32 mode;
 
+	if (!ifp->drvr->settings->arpoe)
+		enable = false;
+
 	if (enable && brcmf_is_apmode_operating(ifp->drvr->wiphy)) {
 		brcmf_dbg(TRACE, "Skip ARP/ND offload enable when soft AP is running\n");
 		return;
@@ -1016,6 +1019,9 @@ static int brcmf_inetaddr_changed(struct notifier_block *nb,
 		if (idx == BRCMF_MAX_IFS - 1)
 			return NOTIFY_DONE;
 	}
+
+	if (!drvr->settings->arpoe)
+		return NOTIFY_OK;
 
 	/* check if arp offload is supported */
 	ret = brcmf_fil_iovar_int_get(ifp, "arpoe", &val);
