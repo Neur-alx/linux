@@ -140,6 +140,7 @@
 			gpios = <&pio 116 GPIO_ACTIVE_LOW>;
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_LID>;
+			debounce-interval = <150>;
 			wakeup-source;
 		};
 	};
