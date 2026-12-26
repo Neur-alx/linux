@@ -1527,6 +1527,7 @@
 };
 
 &cpu_thermal {
+	polling-delay-passive = <200>;
 	sustainable-power = <4000>;
 
 	trips {
@@ -1543,11 +1544,11 @@
 					 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
-			contribution = <1024>;
+			contribution = <2048>;
 		};
 
 		map1 {
-			contribution = <3072>;
+			contribution = <2048>;
 		};
 	};
 };
