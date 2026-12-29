@@ -11,6 +11,7 @@
  */
 
 #include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
 #include <linux/module.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
@@ -22,6 +23,20 @@
 #include <media/videobuf2-v4l2.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-memops.h>
+
+static atomic_t vb2_dc_resv_waits = ATOMIC_INIT(0);
+
+static int vb2_dc_resv_waits_get(char *buffer, const struct kernel_param *kp)
+{
+	return sprintf(buffer, "%d\n", atomic_read(&vb2_dc_resv_waits));
+}
+
+static const struct kernel_param_ops vb2_dc_resv_waits_ops = {
+	.get = vb2_dc_resv_waits_get,
+};
+
+module_param_cb(resv_waits, &vb2_dc_resv_waits_ops, NULL, 0444);
+MODULE_PARM_DESC(resv_waits, "Number of dma_resv waits on MMAP buffer prepare");
 
 struct vb2_dc_buf {
 	struct device			*dev;
@@ -38,6 +53,8 @@ struct vb2_dc_buf {
 	struct vb2_vmarea_handler	handler;
 	refcount_t			refcount;
 	struct sg_table			*sgt_base;
+	struct dma_resv			resv;
+	bool				has_resv;
 
 	/* DMABUF related */
 	struct dma_buf_attachment	*db_attach;
@@ -125,6 +142,25 @@ static void vb2_dc_prepare(void *buf_priv)
 	struct vb2_dc_buf *buf = buf_priv;
 	struct sg_table *sgt = buf->dma_sgt;
 
+	/*
+	 * Wait for outstanding consumers (e.g. GPU read fences) attached to
+	 * exported MMAP dma_bufs before the DMA engine overwrites the buffer.
+	 */
+	if (buf->has_resv &&
+	    (buf->dma_dir == DMA_FROM_DEVICE ||
+	     buf->dma_dir == DMA_BIDIRECTIONAL) &&
+	    !dma_resv_test_signaled(&buf->resv, DMA_RESV_USAGE_READ)) {
+		long ret;
+
+		atomic_inc(&vb2_dc_resv_waits);
+		ret = dma_resv_wait_timeout(&buf->resv, DMA_RESV_USAGE_READ,
+					    true, msecs_to_jiffies(100));
+		if (ret <= 0)
+			pr_warn_ratelimited("vb2_dc: dma_resv wait %s (%ld)\n",
+					    ret == 0 ? "timed out" : "interrupted",
+					    ret);
+	}
+
 	/* This takes care of DMABUF and user-enforced cache sync hint */
 	if (buf->vb->skip_cache_sync_on_prepare)
 		return;
@@ -184,6 +220,8 @@ static void vb2_dc_put(void *buf_priv)
 		dma_free_attrs(buf->dev, buf->size, buf->cookie,
 			       buf->dma_addr, buf->attrs);
 	}
+	if (buf->has_resv)
+		dma_resv_fini(&buf->resv);
 	put_device(buf->dev);
 	kfree(buf);
 }
@@ -268,6 +306,9 @@ static void *vb2_dc_alloc(struct vb2_buffer *vb,
 	buf->handler.arg = buf;
 
 	refcount_set(&buf->refcount, 1);
+
+	dma_resv_init(&buf->resv);
+	buf->has_resv = true;
 
 	return buf;
 }
@@ -508,6 +549,8 @@ static struct dma_buf *vb2_dc_get_dmabuf(struct vb2_buffer *vb,
 	exp_info.size = buf->size;
 	exp_info.flags = flags;
 	exp_info.priv = buf;
+	if (buf->has_resv)
+		exp_info.resv = &buf->resv;
 
 	if (!buf->sgt_base)
 		buf->sgt_base = vb2_dc_get_base_sgt(buf);
