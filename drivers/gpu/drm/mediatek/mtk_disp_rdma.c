@@ -7,6 +7,7 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -72,6 +73,7 @@ struct mtk_disp_rdma_data {
 	unsigned int fifo_size;
 	const u32 *formats;
 	size_t num_formats;
+	bool set_direct_link_ultra;
 };
 
 /*
@@ -172,6 +174,10 @@ void mtk_rdma_clk_disable(struct device *dev)
 
 void mtk_rdma_start(struct device *dev)
 {
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+
+	/* Clear any stale FIFO underflow flag before enabling RDMA (W0C). */
+	writel(~RDMA_FIFO_UNDERFLOW_INT, rdma->regs + DISP_REG_RDMA_INT_STATUS);
 	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN,
 			 RDMA_ENGINE_EN);
 }
@@ -207,6 +213,31 @@ void mtk_rdma_config(struct device *dev, unsigned int width,
 	 * threhold will not overflow
 	 */
 	threshold = rdma_fifo_size * 7 / 10;
+	if (rdma->data && rdma->data->set_direct_link_ultra) {
+		unsigned int fps = vrefresh ? vrefresh : 60;
+		unsigned int bpp = bpc ? DIV_ROUND_UP(bpc * 4, 8) : 4;
+		u32 fifo_slots = rdma_fifo_size / 16;
+		u64 consume = div_u64((u64)width * height * fps * bpp * 115,
+				      16 * 100);
+		u32 ultra_low = div_u64(consume * 6, 1000000);
+		u32 pre_ultra_low = div_u64(consume * 8, 1000000);
+		u32 pre_ultra_high = div_u64(consume * 9, 1000000);
+		u32 pre_ultra_low_ofs, pre_ultra_high_ofs, gmc;
+
+		ultra_low = min_t(u32, ultra_low, 0xff);
+		pre_ultra_low = min_t(u32, pre_ultra_low, fifo_slots);
+		pre_ultra_high = min_t(u32, pre_ultra_high, fifo_slots);
+		pre_ultra_low_ofs = pre_ultra_low > ultra_low ?
+				    min_t(u32, pre_ultra_low - ultra_low, 0xff) : 1;
+		pre_ultra_high_ofs = pre_ultra_high > pre_ultra_low ?
+				     min_t(u32, pre_ultra_high - pre_ultra_low, 0xff) : 1;
+
+		gmc = ultra_low | (pre_ultra_low_ofs << 8) | (1U << 16) |
+		      (pre_ultra_high_ofs << 24);
+		mtk_ddp_write(cmdq_pkt, gmc, &rdma->cmdq_reg, rdma->regs,
+			      DISP_RDMA_MEM_GMC_SETTING_0);
+		threshold = pre_ultra_low * 16;
+	}
 	reg = RDMA_FIFO_UNDERFLOW_EN |
 	      RDMA_FIFO_PSEUDO_SIZE(rdma_fifo_size) |
 	      RDMA_OUTPUT_VALID_FIFO_THRESHOLD(threshold);
@@ -386,6 +417,7 @@ static const struct mtk_disp_rdma_data mt8173_rdma_driver_data = {
 	.fifo_size = SZ_8K,
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
+	.set_direct_link_ultra = true,
 };
 
 static const struct mtk_disp_rdma_data mt8183_rdma_driver_data = {
